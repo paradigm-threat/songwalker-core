@@ -43,6 +43,42 @@ pub enum Statement {
     },
     /// `// text`
     Comment(String),
+    /// `when condition -> action` — state-driven song switching.
+    When {
+        condition: WhenCondition,
+        action: WhenAction,
+        span_start: usize,
+        span_end: usize,
+    },
+}
+
+/// Condition for a `when` rule. Evaluated each block with current state.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum WhenCondition {
+    /// `state.key == value`
+    StateKeyEq { key: String, value: WhenValue },
+    /// `state.key != prev(state.key)` — triggers on change.
+    StateKeyNePrev { key: String },
+    /// `state.key in [a, b, c]`
+    StateKeyIn { key: String, values: Vec<WhenValue> },
+}
+
+/// Value in a when condition (number, string, or state reference).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum WhenValue {
+    Number(f64),
+    String(String),
+    /// Reference to state.key (evaluated at runtime).
+    StateKey(String),
+}
+
+/// Action when a when condition matches.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum WhenAction {
+    /// `playSong(id)` — switch to song. Id can be literal or state key.
+    PlaySong(WhenValue),
+    /// `continue` — don't switch; keep current song.
+    Continue,
 }
 
 /// A statement inside a track body.
@@ -156,7 +192,8 @@ impl Statement {
             Statement::TrackDef { span_start, span_end, .. }
             | Statement::TrackCall { span_start, span_end, .. }
             | Statement::ConstDecl { span_start, span_end, .. }
-            | Statement::Assignment { span_start, span_end, .. } => (*span_start, *span_end),
+            | Statement::Assignment { span_start, span_end, .. }
+            | Statement::When { span_start, span_end, .. } => (*span_start, *span_end),
             Statement::Comment(_) => (usize::MAX, usize::MAX),
         }
     }

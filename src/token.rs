@@ -11,6 +11,7 @@ pub enum Token {
     Const,
     Let,
     For,
+    When,
 
     // Punctuation
     Star,       // *
@@ -20,6 +21,7 @@ pub enum Token {
     Semicolon,  // ;
     Comma,      // ,
     Eq,         // =
+    EqEq,       // ==
     LParen,     // (
     RParen,     // )
     LBracket,   // [
@@ -28,11 +30,13 @@ pub enum Token {
     RBrace,     // }
     Lt,         // <
     Gt,         // >
+    Neq,        // !=
     Plus,       // +
     Minus,      // -
     PlusPlus,   // ++
     MinusMinus, // --
     Colon,      // :
+    Arrow,      // ->
 
     // Structural
     Newline,
@@ -69,6 +73,7 @@ pub fn token_to_string(token: &Token) -> String {
         Token::Const => "const".into(),
         Token::Let => "let".into(),
         Token::For => "for".into(),
+        Token::When => "when".into(),
         Token::Star => "*".into(),
         Token::At => "@".into(),
         Token::Slash => "/".into(),
@@ -76,6 +81,7 @@ pub fn token_to_string(token: &Token) -> String {
         Token::Semicolon => ";".into(),
         Token::Comma => ",".into(),
         Token::Eq => "=".into(),
+        Token::EqEq => "==".into(),
         Token::LParen => "(".into(),
         Token::RParen => ")".into(),
         Token::LBracket => "[".into(),
@@ -84,11 +90,13 @@ pub fn token_to_string(token: &Token) -> String {
         Token::RBrace => "}".into(),
         Token::Lt => "<".into(),
         Token::Gt => ">".into(),
+        Token::Neq => "!=".into(),
         Token::Plus => "+".into(),
         Token::Minus => "-".into(),
         Token::PlusPlus => "++".into(),
         Token::MinusMinus => "--".into(),
         Token::Colon => ":".into(),
+        Token::Arrow => "->".into(),
         Token::Newline => "\n".into(),
         Token::Comment(s) => format!("// {s}"),
         Token::EOF => "".into(),

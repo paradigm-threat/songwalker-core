@@ -18,3 +18,6 @@ pub mod reverb;
 pub mod sampler;
 pub mod tuner;
 pub mod voice;
+
+#[cfg(feature = "wav")]
+pub mod wav;

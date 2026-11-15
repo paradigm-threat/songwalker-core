@@ -151,9 +151,17 @@ impl Lexer {
                 self.advance();
                 Ok(self.spanned(Token::Comma, start))
             }
+            '=' if self.peek_at(1) == Some('=') => {
+                self.pos += 2;
+                Ok(self.spanned(Token::EqEq, start))
+            }
             '=' => {
                 self.advance();
                 Ok(self.spanned(Token::Eq, start))
+            }
+            '!' if self.peek_at(1) == Some('=') => {
+                self.pos += 2;
+                Ok(self.spanned(Token::Neq, start))
             }
             '(' => {
                 self.advance();
@@ -202,6 +210,10 @@ impl Lexer {
             '-' if self.peek_at(1) == Some('-') => {
                 self.pos += 2;
                 Ok(self.spanned(Token::MinusMinus, start))
+            }
+            '-' if self.peek_at(1) == Some('>') => {
+                self.pos += 2;
+                Ok(self.spanned(Token::Arrow, start))
             }
             '-' => {
                 self.advance();
@@ -316,6 +328,7 @@ impl Lexer {
             "const" => Token::Const,
             "let" => Token::Let,
             "for" => Token::For,
+            "when" => Token::When,
             _ => Token::Ident(text),
         };
         Ok(self.spanned(token, start))

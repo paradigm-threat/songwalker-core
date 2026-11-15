@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use serde::{Deserialize, Serialize};
 
-use crate::ast::*;
+use crate::ast::{WhenAction as AstWhenAction, WhenCondition as AstWhenCondition, WhenValue as AstWhenValue, *};
 
 // ── Song End Mode ───────────────────────────────────────────
 
@@ -76,6 +76,47 @@ pub struct EventList {
     pub total_beats: f64,
     /// How the engine should determine the end of the audio.
     pub end_mode: EndMode,
+    /// State-driven when rules (evaluated at runtime before each block).
+    #[serde(default)]
+    pub when_rules: Vec<WhenRule>,
+}
+
+/// A when rule: condition + action for state-driven song switching.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WhenRule {
+    pub condition: WhenCondition,
+    pub action: WhenAction,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum WhenCondition {
+    StateKeyEq { key: String, value: WhenValue },
+    StateKeyNePrev { key: String },
+    StateKeyIn { key: String, values: Vec<WhenValue> },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum WhenValue {
+    Number(f64),
+    String(String),
+    StateKey(String),
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum WhenAction {
+    PlaySong(WhenValue),
+    Continue,
+}
+
+impl Default for EventList {
+    fn default() -> Self {
+        Self {
+            events: vec![],
+            total_beats: 0.0,
+            end_mode: EndMode::default(),
+            when_rules: vec![],
+        }
+    }
 }
 
 /// A single scheduled event.
@@ -157,6 +198,8 @@ struct CompileCtx {
     current_track_name: Option<String>,
     /// Collected events.
     events: Vec<Event>,
+    /// When rules for state-driven song switching.
+    when_rules: Vec<WhenRule>,
     /// Track definitions available for lookup.
     track_defs: Vec<TrackDef>,
     /// Song-level const bindings: `const name = Oscillator({...})`.
@@ -182,6 +225,7 @@ impl CompileCtx {
             current_track_name: None,
             events: Vec::new(),
             track_defs: Vec::new(),
+            when_rules: Vec::new(),
             consts: HashMap::new(),
             param_bindings: HashMap::new(),
         }
@@ -265,6 +309,7 @@ fn compile_inner(program: &Program, strict: bool) -> Result<EventList, String> {
         total_beats: ctx.cursor.max(ctx.max_cursor),
         events: ctx.events,
         end_mode: ctx.end_mode,
+        when_rules: ctx.when_rules,
     })
 }
 
@@ -304,6 +349,42 @@ fn compile_statement(ctx: &mut CompileCtx, stmt: &Statement) -> Result<(), Strin
             compile_assignment(ctx, target, value)
         }
         Statement::Comment(_) => Ok(()),
+        Statement::When { condition, action, .. } => {
+            ctx.when_rules.push(WhenRule {
+                condition: convert_when_condition(condition),
+                action: convert_when_action(action),
+            });
+            Ok(())
+        }
+    }
+}
+
+fn convert_when_condition(c: &AstWhenCondition) -> WhenCondition {
+    match c {
+        AstWhenCondition::StateKeyEq { key, value } => WhenCondition::StateKeyEq {
+            key: key.clone(),
+            value: convert_when_value(value),
+        },
+        AstWhenCondition::StateKeyNePrev { key } => WhenCondition::StateKeyNePrev { key: key.clone() },
+        AstWhenCondition::StateKeyIn { key, values } => WhenCondition::StateKeyIn {
+            key: key.clone(),
+            values: values.iter().map(convert_when_value).collect(),
+        },
+    }
+}
+
+fn convert_when_value(v: &AstWhenValue) -> WhenValue {
+    match v {
+        AstWhenValue::Number(n) => WhenValue::Number(*n),
+        AstWhenValue::String(s) => WhenValue::String(s.clone()),
+        AstWhenValue::StateKey(k) => WhenValue::StateKey(k.clone()),
+    }
+}
+
+fn convert_when_action(a: &AstWhenAction) -> WhenAction {
+    match a {
+        AstWhenAction::PlaySong(v) => WhenAction::PlaySong(convert_when_value(v)),
+        AstWhenAction::Continue => WhenAction::Continue,
     }
 }
 
@@ -356,6 +437,15 @@ fn evaluate_instrument_expr(ctx: &CompileCtx, expr: &Expr) -> Result<InstrumentC
                                 _ => {} // ignore unknown keys
                             }
                         }
+                    }
+                    Ok(config)
+                }
+                "loadWav" => {
+                    // loadWav("url") — load prerendered WAV as instrument.
+                    // Host fetches URL, decodes via decode_wav, registers as preset "wav:<url>".
+                    let mut config = InstrumentConfig::default();
+                    if let Some(Expr::StringLit(url)) = args.first() {
+                        config.preset_ref = Some(format!("wav:{url}"));
                     }
                     Ok(config)
                 }
@@ -683,6 +773,15 @@ pub fn extract_preset_refs(event_list: &EventList) -> Vec<String> {
         }
     }
     refs
+}
+
+/// Extract WAV URLs from preset refs (format: "wav:<url>").
+/// Host uses these to fetch and decode before registering.
+pub fn extract_wav_refs(event_list: &EventList) -> Vec<String> {
+    extract_preset_refs(event_list)
+        .into_iter()
+        .filter_map(|r| r.strip_prefix("wav:").map(String::from))
+        .collect()
 }
 
 // ── Cursor Context Query ────────────────────────────────────

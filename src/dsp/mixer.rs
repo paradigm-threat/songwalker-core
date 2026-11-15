@@ -10,7 +10,7 @@ pub struct Mixer {
 impl Mixer {
     pub fn new() -> Self {
         Mixer {
-            master_gain: 0.8,
+            master_gain: 0.6,  // Headroom for overlapping voices; output clamped to ±1
             buffer: Vec::new(),
         }
     }
@@ -28,11 +28,12 @@ impl Mixer {
         }
     }
 
-    /// Get the mixed output buffer, with master gain and soft clipping applied.
+    /// Get the mixed output buffer, with master gain and hard clamp to ±1.
+    /// Avoids tanh soft-clip distortion; clamp only engages on overflow.
     pub fn output(&self) -> Vec<f64> {
         self.buffer
             .iter()
-            .map(|&s| soft_clip(s * self.master_gain))
+            .map(|&s| (s * self.master_gain).clamp(-1.0, 1.0))
             .collect()
     }
 
@@ -45,11 +46,6 @@ impl Mixer {
     pub fn is_empty(&self) -> bool {
         self.buffer.is_empty()
     }
-}
-
-/// Soft clipper using tanh to prevent harsh digital clipping.
-fn soft_clip(x: f64) -> f64 {
-    x.tanh()
 }
 
 #[cfg(test)]
@@ -74,8 +70,8 @@ mod tests {
         m.add(0, 0.3);
         m.add(1, 1.0);
         let out = m.output();
-        assert!((out[0] - soft_clip(0.8)).abs() < 1e-10);
-        assert!((out[1] - soft_clip(1.0)).abs() < 1e-10);
+        assert!((out[0] - 0.8f64.clamp(-1.0, 1.0)).abs() < 1e-10);
+        assert!((out[1] - 1.0f64.clamp(-1.0, 1.0)).abs() < 1e-10);
         assert!((out[2] - 0.0).abs() < 1e-10);
     }
 
@@ -88,7 +84,7 @@ mod tests {
         let out = m.output();
         assert!(
             out[0].abs() <= 1.0,
-            "Soft clip should keep output <= 1.0, got {}",
+            "Clamp should keep output <= 1.0, got {}",
             out[0]
         );
     }

@@ -6,6 +6,8 @@
 
 use std::collections::HashMap;
 
+use serde::{Deserialize, Serialize};
+
 use crate::compiler::{EndMode, EventKind, EventList, InstrumentConfig};
 
 use super::chorus::Chorus;
@@ -16,6 +18,84 @@ use super::mixer::Mixer;
 use super::reverb::Reverb;
 use super::sampler::{Sampler, SamplerVoice};
 use super::voice::Voice;
+
+// ── State API (GameWalker integration) ──────────────────────
+
+/// External state passed before each process_block. Host (e.g. GameWalker) feeds
+/// variables like song_id, level, in_menu. Typed: number, string, bool.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct StateSnapshot {
+    pub values: HashMap<String, StateValue>,
+}
+
+/// A single state variable value.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "t", content = "v")]
+pub enum StateValue {
+    Number(f64),
+    String(String),
+    Bool(bool),
+}
+
+impl StateSnapshot {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Parse state from a simple JSON object: `{"song_id": 3, "level": "world", "in_menu": true}`.
+    /// Numbers become Number, strings become String, booleans become Bool.
+    pub fn from_json(json: &str) -> Result<Self, serde_json::Error> {
+        let raw: serde_json::Map<String, serde_json::Value> = serde_json::from_str(json)?;
+        let mut values = HashMap::new();
+        for (k, v) in raw {
+            let sv = match v {
+                serde_json::Value::Number(n) => {
+                    StateValue::Number(n.as_f64().unwrap_or(0.0))
+                }
+                serde_json::Value::String(s) => StateValue::String(s),
+                serde_json::Value::Bool(b) => StateValue::Bool(b),
+                _ => continue,
+            };
+            values.insert(k, sv);
+        }
+        Ok(StateSnapshot { values })
+    }
+
+    pub fn set_number(&mut self, key: impl Into<String>, value: f64) {
+        self.values.insert(key.into(), StateValue::Number(value));
+    }
+
+    pub fn set_string(&mut self, key: impl Into<String>, value: impl Into<String>) {
+        self.values.insert(key.into(), StateValue::String(value.into()));
+    }
+
+    pub fn set_bool(&mut self, key: impl Into<String>, value: bool) {
+        self.values.insert(key.into(), StateValue::Bool(value));
+    }
+
+    pub fn get_number(&self, key: &str) -> Option<f64> {
+        self.values.get(key).and_then(|v| match v {
+            StateValue::Number(n) => Some(*n),
+            _ => None,
+        })
+    }
+
+    pub fn get_string(&self, key: &str) -> Option<&str> {
+        self.values.get(key).and_then(|v| match v {
+            StateValue::String(s) => Some(s.as_str()),
+            _ => None,
+        })
+    }
+
+    pub fn get_bool(&self, key: &str) -> Option<bool> {
+        self.values.get(key).and_then(|v| match v {
+            StateValue::Bool(b) => Some(*b),
+            _ => None,
+        })
+    }
+}
+
+// ── Registered Preset ────────────────────────────────────────
 
 /// A registered preset — either a sampler or a composite instrument.
 #[derive(Debug, Clone)]
@@ -287,6 +367,36 @@ impl Default for MasterEffects {
     }
 }
 
+/// Mutable context for incremental real-time rendering. Created from an EventList;
+/// passed to `process_block` each frame. State is preserved between calls.
+#[allow(dead_code)] // bpm/tuning_pitch reserved for future state-driven tempo mapping
+pub struct RealtimeContext {
+    position_samples: usize,
+    scheduled: Vec<ScheduledNote>,
+    next_note_idx: usize,
+    voices: Vec<ActiveVoice>,
+    bpm: f64,
+    tuning_pitch: f64,
+    total_samples: usize,
+}
+
+impl RealtimeContext {
+    /// Returns the current playback position in samples.
+    pub fn position_samples(&self) -> usize {
+        self.position_samples
+    }
+
+    /// Returns true if playback has reached the end (position at or past total_samples).
+    pub fn is_finished(&self) -> bool {
+        self.position_samples >= self.total_samples
+    }
+
+    /// Total output length in samples (matches batch render).
+    pub fn output_length(&self) -> usize {
+        self.total_samples
+    }
+}
+
 /// The audio rendering engine.
 pub struct AudioEngine {
     pub sample_rate: f64,
@@ -317,6 +427,206 @@ impl AudioEngine {
     /// Register a composite instrument preset for use during rendering.
     pub fn register_composite(&mut self, name: String, composite: CompositeInstrument) {
         self.preset_registry.insert(name, RegisteredPreset::Composite(composite));
+    }
+
+    /// Create a real-time context from an EventList. Use with `process_block` for
+    /// chunked rendering. State is passed before each block for future state-driven logic.
+    pub fn create_realtime_context(&self, event_list: &EventList) -> RealtimeContext {
+        let mut bpm = self.bpm;
+        let mut tuning_pitch = self.tuning_pitch;
+        for evt in &event_list.events {
+            if let EventKind::SetProperty { target, value } = &evt.kind {
+                if target == "track.beatsPerMinute" {
+                    if let Ok(v) = value.parse::<f64>() {
+                        bpm = v;
+                    }
+                } else if target == "track.tuningPitch" {
+                    if let Ok(v) = value.parse::<f64>() {
+                        tuning_pitch = v;
+                    }
+                }
+            }
+        }
+
+        let cursor_samples = {
+            let seconds = event_list.total_beats * 60.0 / bpm;
+            (seconds * self.sample_rate) as usize
+        };
+
+        let mut scheduled: Vec<ScheduledNote> = Vec::new();
+        for evt in &event_list.events {
+            if let EventKind::Note {
+                pitch,
+                velocity,
+                gate,
+                instrument,
+                ..
+            } = &evt.kind
+            {
+                if let Some(freq) = note_to_frequency_with_tuning(pitch, tuning_pitch) {
+                    let start = {
+                        let s = evt.time * 60.0 / bpm;
+                        (s * self.sample_rate) as usize
+                    };
+                    let gate_seconds = gate * 60.0 / bpm;
+                    let release = start + (gate_seconds * self.sample_rate) as usize;
+                    scheduled.push(ScheduledNote {
+                        start_sample: start,
+                        release_sample: release,
+                        frequency: freq,
+                        velocity: *velocity / 127.0,
+                        instrument: instrument.clone(),
+                    });
+                }
+            }
+        }
+        scheduled.sort_by_key(|n| n.start_sample);
+
+        let default_release = 0.3_f64;
+        let effects_tail_samples = (0.5 * self.sample_rate) as usize;
+        let total_samples = match event_list.end_mode {
+            EndMode::Gate => {
+                let max_gate = scheduled.iter().map(|n| n.release_sample).max().unwrap_or(0);
+                cursor_samples.max(max_gate)
+            }
+            EndMode::Release => {
+                let max_release = scheduled
+                    .iter()
+                    .map(|n| {
+                        let rel = n.instrument.release.unwrap_or(default_release);
+                        n.release_sample + (rel * self.sample_rate) as usize
+                    })
+                    .max()
+                    .unwrap_or(0);
+                cursor_samples.max(max_release)
+            }
+            EndMode::Tail => {
+                let max_tail = scheduled
+                    .iter()
+                    .map(|n| {
+                        let rel = n.instrument.release.unwrap_or(default_release);
+                        n.release_sample + (rel * self.sample_rate) as usize + effects_tail_samples
+                    })
+                    .max()
+                    .unwrap_or(0);
+                cursor_samples.max(max_tail)
+            }
+        };
+
+        RealtimeContext {
+            position_samples: 0,
+            scheduled,
+            next_note_idx: 0,
+            voices: Vec::new(),
+            bpm,
+            tuning_pitch,
+            total_samples,
+        }
+    }
+
+    /// Render one block of mono f64 samples. Advances the context. State is passed
+    /// before the buffer for future state-driven song switching (e.g. when state.song_id changes).
+    /// Block size is configurable; typical values 128–512 for AudioWorklet.
+    pub fn process_block(
+        &self,
+        ctx: &mut RealtimeContext,
+        block_size: usize,
+        _state: Option<&StateSnapshot>,
+    ) -> Vec<f64> {
+        let block_start = ctx.position_samples;
+        let block_end = (block_start + block_size).min(ctx.total_samples);
+        let this_block = block_end - block_start;
+
+        if this_block == 0 {
+            return Vec::new();
+        }
+
+        let mut mixer = Mixer::new();
+        mixer.clear(this_block);
+
+        // Activate new notes that start in this block
+        while ctx.next_note_idx < ctx.scheduled.len()
+            && ctx.scheduled[ctx.next_note_idx].start_sample < block_end
+        {
+            let note = &ctx.scheduled[ctx.next_note_idx];
+            if ctx.voices.len() < self.max_voices {
+                let voice = if let Some(ref preset_name) = note.instrument.preset_ref {
+                    if let Some(preset) = self.preset_registry.get(preset_name) {
+                        let midi_note = note_to_midi_from_freq(note.frequency, ctx.tuning_pitch);
+                        match preset {
+                            RegisteredPreset::Sampler(sampler) => {
+                                if let Some(zone) = sampler.find_zone(midi_note) {
+                                    let mut sv = SamplerVoice::new(
+                                        zone,
+                                        midi_note,
+                                        note.velocity,
+                                        ctx.tuning_pitch,
+                                        self.sample_rate,
+                                    );
+                                    sv.release_sample = note.release_sample;
+                                    ActiveVoice::Sampler(sv)
+                                } else {
+                                    let mut v = Voice::with_config(self.sample_rate, &note.instrument);
+                                    v.release_sample = note.release_sample;
+                                    v.note_on(note.frequency, note.velocity);
+                                    ActiveVoice::Oscillator(v)
+                                }
+                            }
+                            RegisteredPreset::Composite(composite) => {
+                                let sub_voices = composite.trigger_note(
+                                    midi_note,
+                                    note.velocity,
+                                    ctx.tuning_pitch,
+                                    self.sample_rate,
+                                );
+                                if sub_voices.is_empty() {
+                                    let mut v = Voice::with_config(self.sample_rate, &note.instrument);
+                                    v.release_sample = note.release_sample;
+                                    v.note_on(note.frequency, note.velocity);
+                                    ActiveVoice::Oscillator(v)
+                                } else {
+                                    ActiveVoice::Composite(sub_voices, note.release_sample)
+                                }
+                            }
+                        }
+                    } else {
+                        let mut v = Voice::with_config(self.sample_rate, &note.instrument);
+                        v.release_sample = note.release_sample;
+                        v.note_on(note.frequency, note.velocity);
+                        ActiveVoice::Oscillator(v)
+                    }
+                } else {
+                    let mut v = Voice::with_config(self.sample_rate, &note.instrument);
+                    v.release_sample = note.release_sample;
+                    v.note_on(note.frequency, note.velocity);
+                    ActiveVoice::Oscillator(v)
+                };
+                ctx.voices.push(voice);
+            }
+            ctx.next_note_idx += 1;
+        }
+
+        // Note releases
+        for voice in ctx.voices.iter_mut() {
+            if voice.release_sample() >= block_start && voice.release_sample() < block_end {
+                voice.note_off();
+            }
+        }
+
+        // Render voices into mixer
+        for voice in ctx.voices.iter_mut() {
+            if !voice.is_finished() {
+                for i in 0..this_block {
+                    let sample = voice.next_sample();
+                    mixer.add(i, sample);
+                }
+            }
+        }
+
+        ctx.voices.retain(|v| !v.is_finished());
+        ctx.position_samples = block_end;
+
+        mixer.output()
     }
 
     /// Render an entire EventList to mono f64 samples.
@@ -660,6 +970,26 @@ mod tests {
             ],
             total_beats: 2.0,
             end_mode: EndMode::Gate,
+            when_rules: vec![],
+        }
+    }
+
+    #[test]
+    fn process_block_matches_render() {
+        let event_list = make_simple_song();
+        let engine = AudioEngine::new(44100.0);
+        let batch = engine.render(&event_list);
+
+        let mut ctx = engine.create_realtime_context(&event_list);
+        let mut chunked = Vec::new();
+        while !ctx.is_finished() {
+            let block = engine.process_block(&mut ctx, 128, None);
+            chunked.extend(block);
+        }
+
+        assert_eq!(batch.len(), chunked.len(), "process_block output length should match render");
+        for (i, (a, b)) in batch.iter().zip(chunked.iter()).enumerate() {
+            assert!((a - b).abs() < 1e-10, "sample mismatch at {i}: batch={a} chunked={b}");
         }
     }
 
@@ -787,6 +1117,7 @@ mod tests {
             ],
             total_beats: 1.0,
             end_mode: EndMode::Gate,
+            when_rules: vec![],
         };
         let audio = engine.render(&song);
         // Should produce non-silent output (the tuning change is applied)
@@ -841,6 +1172,7 @@ mod tests {
             events: vec![],
             total_beats: 1.0,
             end_mode: EndMode::Gate,
+            when_rules: vec![],
         };
         let audio = engine.render(&song);
 
@@ -868,6 +1200,7 @@ mod tests {
             }],
             total_beats: 1.0,
             end_mode: EndMode::Gate,
+            when_rules: vec![],
         };
 
         let tail_song = EventList {
@@ -885,6 +1218,7 @@ mod tests {
             }],
             total_beats: 1.0,
             end_mode: EndMode::Tail,
+            when_rules: vec![],
         };
 
         let gate_audio = engine.render(&gate_song);
@@ -930,6 +1264,7 @@ mod tests {
             ],
             total_beats: 2.0,
             end_mode: EndMode::Tail,
+            when_rules: vec![],
         };
 
         let audio = engine.render(&song);
@@ -1006,6 +1341,7 @@ mod tests {
             ],
             total_beats: 1.0,
             end_mode: EndMode::Gate,
+            when_rules: vec![],
         };
 
         let audio = engine.render(&song);
@@ -1039,6 +1375,7 @@ mod tests {
             }],
             total_beats: 1.0,
             end_mode: EndMode::Gate,
+            when_rules: vec![],
         };
 
         let audio = engine.render(&song);
@@ -1110,6 +1447,7 @@ mod tests {
             }],
             total_beats: 1.0,
             end_mode: EndMode::Gate,
+            when_rules: vec![],
         };
 
         let audio = engine.render(&song);
@@ -1167,6 +1505,7 @@ mod tests {
             }],
             total_beats: 1.0,
             end_mode: EndMode::Gate,
+            when_rules: vec![],
         };
 
         let audio = engine.render(&song);
@@ -1238,6 +1577,7 @@ mod tests {
             }],
             total_beats: 1.0,
             end_mode: EndMode::Gate,
+            when_rules: vec![],
         };
 
         let audio = engine.render(&song);

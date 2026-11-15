@@ -29,6 +29,8 @@ hound = { version = "3.5", optional = true }
 minimp3 = { version = "0.5", optional = true }
 
 [features]
-default = []
+default = ["wav"]
+# WAV file loading for prerendered audio
+wav = ["dep:hound"]
 # Enable networking & catalog management capabilities
 catalog = ["dep:reqwest", "dep:tokio", "dep:base64", "dep:directories", "dep:sha2", "dep:hound", "dep:minimp3"]

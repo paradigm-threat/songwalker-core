@@ -163,6 +163,7 @@ impl Parser {
                 }
             }
             Token::Const => self.parse_const_decl(),
+            Token::When => self.parse_when_statement(),
             Token::Ident(_) => self.parse_ident_statement(false),
             _ => Err(ParseError::UnexpectedToken {
                 expected: "statement (track, const, identifier, or comment)".into(),
@@ -400,6 +401,123 @@ impl Parser {
         let value = self.parse_expr()?;
         let end_span = self.tokens[self.pos.saturating_sub(1)].span.end;
         Ok(TrackStatement::Assignment { target, value, span_start: start_span, span_end: end_span })
+    }
+
+    // ── When Statement ────────────────────────────────────────
+
+    fn parse_when_statement(&mut self) -> Result<Statement, ParseError> {
+        let start_span = self.span().start;
+        self.expect(&Token::When)?;
+        let condition = self.parse_when_condition()?;
+        self.expect(&Token::Arrow)?;
+        let action = self.parse_when_action()?;
+        let end_span = self.tokens[self.pos.saturating_sub(1)].span.end;
+        Ok(Statement::When {
+            condition,
+            action,
+            span_start: start_span,
+            span_end: end_span,
+        })
+    }
+
+    fn parse_when_condition(&mut self) -> Result<WhenCondition, ParseError> {
+        let (key, _) = self.parse_state_access()?;
+        if self.eat(&Token::EqEq) {
+            let value = self.parse_when_value()?;
+            return Ok(WhenCondition::StateKeyEq { key, value });
+        }
+        if matches!(self.peek(), Token::Ident(s) if s == "in") {
+            self.advance();
+            self.expect(&Token::LBracket)?;
+            let mut values = Vec::new();
+            if !self.check(&Token::RBracket) {
+                values.push(self.parse_when_value()?);
+                while self.eat(&Token::Comma) {
+                    values.push(self.parse_when_value()?);
+                }
+            }
+            self.expect(&Token::RBracket)?;
+            return Ok(WhenCondition::StateKeyIn { key, values });
+        }
+        if self.check(&Token::Neq) {
+            self.advance();
+            // Expect prev(state.key)
+            if let Token::Ident(ref s) = self.peek() {
+                if s == "prev" {
+                    self.advance();
+                    self.expect(&Token::LParen)?;
+                    let (prev_key, _) = self.parse_state_access()?;
+                    self.expect(&Token::RParen)?;
+                    if prev_key == key {
+                        return Ok(WhenCondition::StateKeyNePrev { key });
+                    }
+                }
+            }
+        }
+        Err(ParseError::UnexpectedToken {
+            expected: "==, != prev(state.key), or in [...]".into(),
+            found: self.peek(),
+            span: self.span(),
+        })
+    }
+
+    fn parse_state_access(&mut self) -> Result<(String, usize), ParseError> {
+        let start = self.span().start;
+        let obj = self.expect_ident()?;
+        if obj != "state" {
+            return Err(ParseError::UnexpectedToken {
+                expected: "state".into(),
+                found: Token::Ident(obj),
+                span: self.span(),
+            });
+        }
+        self.expect(&Token::Dot)?;
+        let key = self.expect_ident()?;
+        Ok((key, start))
+    }
+
+    fn parse_when_value(&mut self) -> Result<WhenValue, ParseError> {
+        use crate::ast::WhenValue;
+        match self.peek() {
+            Token::Number(n) => {
+                self.advance();
+                Ok(WhenValue::Number(n))
+            }
+            Token::StringLit(s) => {
+                self.advance();
+                Ok(WhenValue::String(s))
+            }
+            Token::Ident(ref name) if name == "state" => {
+                let (key, _) = self.parse_state_access()?;
+                Ok(WhenValue::StateKey(key))
+            }
+            _ => Err(ParseError::UnexpectedToken {
+                expected: "number, string, or state.key".into(),
+                found: self.peek(),
+                span: self.span(),
+            }),
+        }
+    }
+
+    fn parse_when_action(&mut self) -> Result<WhenAction, ParseError> {
+        match self.peek() {
+            Token::Ident(ref s) if s == "continue" => {
+                self.advance();
+                Ok(WhenAction::Continue)
+            }
+            Token::Ident(ref s) if s == "playSong" => {
+                self.advance();
+                self.expect(&Token::LParen)?;
+                let value = self.parse_when_value()?;
+                self.expect(&Token::RParen)?;
+                Ok(WhenAction::PlaySong(value))
+            }
+            _ => Err(ParseError::UnexpectedToken {
+                expected: "playSong(...) or continue".into(),
+                found: self.peek(),
+                span: self.span(),
+            }),
+        }
     }
 
     // ── Const Declaration ───────────────────────────────────
@@ -1036,5 +1154,60 @@ track riff(instrument) {
             .filter(|s| !matches!(s, Statement::Comment(_)))
             .collect();
         assert_eq!(non_comment.len(), 5);
+    }
+
+    #[test]
+    fn test_parse_when_state_driven() {
+        let program = parse(
+            r#"
+when state.song_id != prev(state.song_id) -> playSong(state.song_id);
+when state.song_id in [1, 2] -> continue;
+when state.song_id == 5 -> playSong("boss");
+"#,
+        )
+        .unwrap();
+        let whens: Vec<_> = program
+            .statements
+            .iter()
+            .filter_map(|s| match s {
+                Statement::When { condition, action, .. } => Some((condition, action)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(whens.len(), 3);
+        use crate::ast::{WhenAction, WhenCondition};
+        match &whens[0].0 {
+            WhenCondition::StateKeyNePrev { key } => assert_eq!(key, "song_id"),
+            _ => panic!("expected StateKeyNePrev"),
+        }
+        match &whens[0].1 {
+            WhenAction::PlaySong(v) => match v {
+                crate::ast::WhenValue::StateKey(k) => assert_eq!(k, "song_id"),
+                _ => panic!("expected StateKey"),
+            },
+            _ => panic!("expected PlaySong"),
+        }
+        match &whens[1].0 {
+            WhenCondition::StateKeyIn { key, values } => {
+                assert_eq!(key, "song_id");
+                assert_eq!(values.len(), 2);
+            }
+            _ => panic!("expected StateKeyIn"),
+        }
+        match &whens[1].1 {
+            WhenAction::Continue => {}
+            _ => panic!("expected Continue"),
+        }
+        match &whens[2].0 {
+            WhenCondition::StateKeyEq { key, value } => {
+                assert_eq!(key, "song_id");
+                if let crate::ast::WhenValue::Number(n) = value {
+                    assert_eq!(*n, 5.0);
+                } else {
+                    panic!("expected Number");
+                }
+            }
+            _ => panic!("expected StateKeyEq"),
+        }
     }
 }

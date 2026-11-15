@@ -73,6 +73,7 @@ mod tests {
             }],
             total_beats: 1.0,
             end_mode: EndMode::Gate,
+            when_rules: vec![],
         };
 
         let wav = render_wav(&song, 44100);
@@ -98,6 +99,7 @@ mod tests {
             events: vec![],
             total_beats: 1.0,
             end_mode: EndMode::Gate,
+            when_rules: vec![],
         };
 
         let wav = render_wav(&song, 44100);
