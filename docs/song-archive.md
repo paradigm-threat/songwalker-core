@@ -18,3 +18,10 @@ The archive's entry is a UTF-8 `.sw` file. Top-level `include("./parts/intro.sw"
 Each file entry contains `path`, `size` in bytes, `sha256`, and `storage`. Embedded storage is `{"embedded":{"packed_bytes":123}}`. Linked storage is `{"external":{"url":"https://example.org/sample.wav"}}`. Asset entries also contain `reference`, the local URL or absolute HTTPS URL by which a preset requests that asset. Linked assets resolve only through the URLs in the manifest. The SDK verifies linked bytes before handing them to the instrument loader.
 
 Rust and WASM use the same limits. The manifest is at most 256 KiB, the archive contains at most 512 entries, and the declared embedded files expand to at most 32 MiB. Playback enforces a separate decoded sample limit.
+
+## Convert older rest syntax
+
+Choose **Tools and settings → Convert legacy song** in the editor or run
+`songwalker_cli migrate-rests old.swa converted.swa`. The converter rewrites
+explicit rest statements in the entry and included sources. The new archive
+keeps the original embedded asset bytes, references, and pinned links.

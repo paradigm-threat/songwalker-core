@@ -118,22 +118,38 @@ track tone() {
     track.instrument = Oscillator({ type: "triangle" });
     rest /4 // leading
     C4 rest 0.5 D4@0.75 1.25
+    [C4, E4] /2 rest . F4
+    echo() rest /4
     for (let i = 0; i < 2; i++) {
         rest 1/4; E4@0.25 1
     }
     rest
     // rest is allowed as a word in comments
 }
+track echo() { A4 1 }
 "#;
         let current = migrate_source(legacy).unwrap();
         assert!(current.contains("    1/4 // leading"));
         assert!(current.contains("C4; 0.5 D4@0.75 1.25"));
+        assert!(current.contains("[C4, E4] /2; . F4"));
+        assert!(current.contains("echo(); 1/4"));
         assert!(current.contains("1/4; E4@0.25 1"));
         assert!(current.contains("    .\n    // rest"));
         assert_eq!(migrate_source(&current).unwrap(), current);
         let before = compile_for_editor(&crate::parse_dialect(legacy, true).unwrap()).unwrap();
+        assert!(crate::parse_dialect(legacy, false).is_err());
         let after = compile_for_editor(&crate::parse_dialect(&current, false).unwrap()).unwrap();
         assert_eq!(before.score.total_beats, after.score.total_beats);
+        fn note_timing(score: &crate::compiler::EventList) -> Vec<(&str, f64, f64)> {
+            score.events.iter().filter_map(|event| {
+                match &event.kind {
+                    crate::compiler::EventKind::Note { pitch, gate, .. } =>
+                        Some((pitch.as_str(), event.time, *gate)),
+                    _ => None,
+                }
+            }).collect()
+        }
+        assert_eq!(note_timing(&before.score), note_timing(&after.score));
         let engine = crate::dsp::engine::AudioEngine::new(8_000.0);
         assert_eq!(engine.render(&before.score), engine.render(&after.score));
     }
@@ -152,11 +168,14 @@ track tone() {
     fn migration_keeps_archive_files_and_pins() {
         let mut builder = Builder::new("song.sw".into());
         builder
-            .append("song.sw".into(), b"include(\"part.sw\");\nt();", None, None)
+            .append("song.sw".into(), b"include(\"parts/intro.sw\");\nt();", None, None)
+            .unwrap();
+        builder
+            .append("parts/intro.sw".into(), b"include(\"part.sw\");", None, None)
             .unwrap();
         builder
             .append(
-                "part.sw".into(),
+                "parts/part.sw".into(),
                 b"track t() { track.instrument = \"sine\"; rest 1; A4 1 }",
                 None,
                 None,
@@ -177,9 +196,9 @@ track tone() {
             "12".repeat(32),
             78,
         );
-        let bytes = builder.finish().unwrap();
+        let bytes = builder.finish_legacy_fixture().unwrap();
         let migrated = Archive::open(migrate_archive(bytes).unwrap()).unwrap();
-        assert!(!migrated.source("part.sw").unwrap().contains("rest"));
+        assert!(!migrated.source("parts/part.sw").unwrap().contains("rest"));
         assert!(migrated.playback_source(None).unwrap().contains("1; A4"));
         assert_eq!(
             migrated.file("samples/hat.wav").unwrap(),

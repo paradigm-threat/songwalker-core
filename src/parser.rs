@@ -262,6 +262,17 @@ impl Parser {
         }
     }
 
+    pub(crate) fn standalone_duration(source: &str) -> Option<DurationExpr> {
+        let tokens = crate::lexer::Lexer::new(source).tokenize().ok()?;
+        let mut parser = Self::new(tokens);
+        if let TrackStatement::Rest { duration, .. } = parser.parse_track_statement().ok()? {
+            if parser.is_at_end() {
+                return Some(duration);
+            }
+        }
+        None
+    }
+
     // ── Ident-leading statement (note event or track call) ──
 
     fn parse_ident_statement(&mut self, _in_track: bool) -> Result<Statement, ParseError> {
@@ -321,8 +332,7 @@ impl Parser {
         let name = self.expect_ident()?;
 
         if self.legacy_rests && name == "rest"
-            && !self.check(&Token::LParen) && !self.check(&Token::Eq)
-            && !(self.check(&Token::Dot) && matches!(self.peek_at(1), Token::Ident(_)))
+            && !self.check(&Token::LParen) && !self.assignment_follows()
         {
             let duration = self.try_parse_duration()?.unwrap_or(DurationExpr::Dots(1));
             let end_span = self.tokens[self.pos.saturating_sub(1)].span.end;
@@ -372,6 +382,13 @@ impl Parser {
             })
         } else {
             // Note event: pitch was `name`, parse optional step duration
+            if crate::dsp::engine::note_to_midi(&name).is_none() {
+                return Err(ParseError::UnexpectedToken {
+                    expected: "a note pitch such as C4 or a track call".into(),
+                    span: crate::token::Span { start: start_span, end: start_span + name.len() },
+                    found: Token::Ident(name),
+                });
+            }
             let step = self.try_parse_duration()?;
             let end_span = self.tokens[self.pos.saturating_sub(1)].span.end;
             Ok(TrackStatement::NoteEvent {
@@ -383,6 +400,14 @@ impl Parser {
                 span_end: end_span,
             })
         }
+    }
+
+    fn assignment_follows(&self) -> bool {
+        let mut offset = 0;
+        while self.peek_at(offset) == Token::Dot && matches!(self.peek_at(offset + 1), Token::Ident(_)) {
+            offset += 2;
+        }
+        self.peek_at(offset) == Token::Eq
     }
 
     fn parse_dotted_ident_rest(&mut self, first: String) -> Result<String, ParseError> {

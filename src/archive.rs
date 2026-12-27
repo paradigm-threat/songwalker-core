@@ -331,7 +331,20 @@ impl Builder {
     }
 
     /// Embed as much as will fit, moving the largest compressed assets to their pinned links first.
-    pub fn finish(mut self) -> Result<Vec<u8>, String> {
+    pub fn finish(self) -> Result<Vec<u8>, String> {
+        let archive = self.encode()?;
+        let source = archive.playback_source(None)?;
+        let program = crate::parse(&source).map_err(|error| error.to_string())?;
+        crate::compiler::compile_for_editor(&program)?;
+        Ok(archive.bytes)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn finish_legacy_fixture(self) -> Result<Vec<u8>, String> {
+        Ok(self.encode()?.bytes)
+    }
+
+    fn encode(mut self) -> Result<Archive, String> {
         self.files.sort_by(|a, b| a.0.path.cmp(&b.0.path));
         let mut manifest = Manifest {
             entry: self.entry,
@@ -378,11 +391,7 @@ impl Builder {
                 bytes.extend(packed);
             }
         }
-        let archive = Archive::open(bytes)?;
-        let source = archive.playback_source(None)?;
-        let program = crate::parse(&source).map_err(|error| error.to_string())?;
-        crate::compiler::compile_for_editor(&program)?;
-        Ok(archive.bytes)
+        Archive::open(bytes)
     }
 }
 

@@ -4,8 +4,10 @@ use serde::Serialize;
 use wasm_bindgen::prelude::*;
 
 use crate::{
+    ast::DurationExpr,
     compiler::{EditorOrigin, EditorScore, Event, EventKind},
     dsp::engine::note_to_midi,
+    parser::Parser,
 };
 
 #[derive(Clone, Copy)]
@@ -157,7 +159,7 @@ impl NoteMove {
                             && (other.origin.step != note.origin.step || other.gate != note.gate)
                     }) =>
                 {
-                    note.before(source, selected.start)
+                    note.before(source, &selected)
                 }
                 None => preceding_rest(source, selected.start),
                 _ => None,
@@ -217,13 +219,13 @@ impl NoteMove {
                 beat_text(timing.step - delta)
             );
             if delta > 0.0 {
-                let rest = format!("\n    rest {}\n    ", beat_text(delta));
+                let rest = format!("\n    {}\n    ", beat_text(delta));
                 source_offset = timing.range.start + rest.len();
                 edits.push(timing.range.replace(rest + &note));
             } else if let Some(previous) = &self.previous {
                 let separator = if previous.joins_current { "\n    " } else { "" };
                 let adjusted = format!(
-                    "{} {}{}",
+                    "{}{}{}",
                     previous.text,
                     beat_text(previous.step + delta),
                     separator
@@ -341,31 +343,27 @@ impl<'a> SourceNote<'a> {
         }))
     }
 
-    fn before(&self, source: &str, current_start: usize) -> Option<Previous> {
+    fn before(&self, source: &str, current: &Self) -> Option<Previous> {
         let timing = self.timing(source).ok()??;
-        let gap = source[self.end..current_start]
-            .trim()
-            .trim_start_matches(';')
-            .trim();
+        let gap = source[self.end..current.start].trim_matches(|c: char| c == ';' || c.is_whitespace());
         // The rest that a later move introduced is part of the space before the current note.
         // Coalesce it into the previous step when moving earlier again.
         let rest = if gap.is_empty() {
             0.0
         } else {
-            let (name, duration) = gap.split_once(char::is_whitespace)?;
-            if name != "rest" {
-                return None;
-            }
-            let duration: f64 = duration.trim().parse().ok()?;
+            let duration = match Parser::standalone_duration(gap)? {
+                DurationExpr::Dots(_) => current.time - self.time - timing.step,
+                duration => absolute_duration(duration)?,
+            };
             if !duration.is_finite() || duration < 0.0 {
                 return None;
             }
             duration
         };
-        let end = if rest == 0.0 { self.end } else { current_start };
+        let end = if rest == 0.0 { self.end } else { current.start };
         let (pitch_start, pitch_end) = self.pitch_bytes(source).ok()?;
         let text = format!(
-            "{}{}@{}",
+            "{}{}@{} ",
             &source[pitch_start..pitch_end],
             timing.velocity,
             beat_text(timing.gate)
@@ -380,9 +378,9 @@ impl<'a> SourceNote<'a> {
 }
 
 fn preceding_rest(source: &str, current: usize) -> Option<Previous> {
-    let prefix = source.get(..current)?.trim_end();
-    let line = prefix.rsplit('\n').next()?.trim_start();
-    let step: f64 = line.strip_prefix("rest ")?.trim().parse().ok()?;
+    let prefix = source.get(..current)?.trim_end_matches(|c: char| c == ';' || c.is_whitespace());
+    let line = prefix.rsplit(['\n', ';', '{']).next()?.trim_start();
+    let step = absolute_duration(Parser::standalone_duration(line)?)?;
     if !step.is_finite() || step <= 0.0 {
         return None;
     }
@@ -390,9 +388,18 @@ fn preceding_rest(source: &str, current: usize) -> Option<Previous> {
     Some(Previous {
         range: SourceRange::from_bytes(source, end - line.len(), end),
         step,
-        text: "rest".into(),
+        text: String::new(),
         joins_current: false,
     })
+}
+
+fn absolute_duration(duration: DurationExpr) -> Option<f64> {
+    match duration {
+        DurationExpr::Beats(beats) => Some(beats),
+        DurationExpr::Fraction(numerator, denominator) => Some(numerator / denominator),
+        DurationExpr::Inverse(denominator) => Some(1.0 / denominator),
+        DurationExpr::Dots(_) => None,
+    }
 }
 
 fn pitch_name(midi: i32) -> String {

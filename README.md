@@ -110,10 +110,21 @@ C4@1/8 /4   Audible duration 1/8 beat, step 1/4 beat
 ```
 
 ### Rests
+
+A duration on its own advances the track without starting a note. Put it on its
+own line or separate it from the previous note, chord, or call with a semicolon.
+For example, `C4 /4; 1/2 E4 /4` leaves half a beat between the two notes.
+
 ```
 4           Rest for 4 beats
 1/2         Rest for half a beat
+.           Rest for the current default note length
+..          Rest for twice the current default note length
 ```
+
+For a song that spells rests with `rest`, use **Convert legacy song** in the
+web editor or `songwalker_cli migrate-rests old.sw converted.sw` before playing.
+The same command accepts an old and new `.swa` path for a Songwalker archive.
 
 ### Tracks
 ```
