@@ -62,6 +62,8 @@ pub enum TrackStatement {
     /// `[C3@2, E3, G3]@dur /step`
     Chord {
         notes: Vec<ChordNote>,
+        #[serde(default)]
+        velocity: Option<f64>,
         audible_duration: Option<DurationExpr>,
         step_duration: Option<DurationExpr>,
         /// Source byte offset (start).
@@ -109,6 +111,8 @@ pub enum TrackStatement {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChordNote {
     pub pitch: String,
+    #[serde(default)]
+    pub velocity: Option<f64>,
     pub audible_duration: Option<DurationExpr>,
 }
 

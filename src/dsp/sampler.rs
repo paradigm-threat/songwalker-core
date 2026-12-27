@@ -4,32 +4,43 @@
 //! resampling. Supports multi-zone key splits, loop points, and
 //! tuning-aware playback rate calculation.
 
-use crate::preset::{sample_playback_rate, SampleZone};
+use std::sync::Arc;
+
+use crate::preset::{SampleZone, sample_playback_rate};
 
 /// A single sample buffer loaded into memory.
 #[derive(Debug, Clone)]
 pub struct SampleBuffer {
     /// Mono f64 samples.
-    pub data: Vec<f64>,
+    pub data: Arc<[f64]>,
     /// Native sample rate of the audio.
     pub sample_rate: u32,
 }
 
 impl SampleBuffer {
     pub fn new(data: Vec<f64>, sample_rate: u32) -> Self {
-        SampleBuffer { data, sample_rate }
+        SampleBuffer {
+            data: data.into(),
+            sample_rate,
+        }
     }
 
     /// Create from 16-bit signed PCM data.
     pub fn from_i16(pcm: &[i16], sample_rate: u32) -> Self {
         let data: Vec<f64> = pcm.iter().map(|&s| s as f64 / 32768.0).collect();
-        SampleBuffer { data, sample_rate }
+        SampleBuffer {
+            data: data.into(),
+            sample_rate,
+        }
     }
 
     /// Create from f32 samples.
     pub fn from_f32(samples: &[f32], sample_rate: u32) -> Self {
         let data: Vec<f64> = samples.iter().map(|&s| s as f64).collect();
-        SampleBuffer { data, sample_rate }
+        SampleBuffer {
+            data: data.into(),
+            sample_rate,
+        }
     }
 
     pub fn len(&self) -> usize {

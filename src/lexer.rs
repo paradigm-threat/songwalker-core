@@ -238,10 +238,18 @@ impl Lexer {
                         s.push('\\');
                         s.push(c);
                     }
-                    None => return Err(LexError::UnterminatedString { pos: self.byte_pos_of(start) }),
+                    None => {
+                        return Err(LexError::UnterminatedString {
+                            pos: self.byte_pos_of(start),
+                        });
+                    }
                 },
                 Some(c) => s.push(c),
-                None => return Err(LexError::UnterminatedString { pos: self.byte_pos_of(start) }),
+                None => {
+                    return Err(LexError::UnterminatedString {
+                        pos: self.byte_pos_of(start),
+                    });
+                }
             }
         }
         Ok(self.spanned(Token::StringLit(s), start))
@@ -257,11 +265,19 @@ impl Lexer {
                     pattern.push('\\');
                     match self.advance() {
                         Some(c) => pattern.push(c),
-                        None => return Err(LexError::UnterminatedRegex { pos: self.byte_pos_of(start) }),
+                        None => {
+                            return Err(LexError::UnterminatedRegex {
+                                pos: self.byte_pos_of(start),
+                            });
+                        }
                     }
                 }
                 Some(c) => pattern.push(c),
-                None => return Err(LexError::UnterminatedRegex { pos: self.byte_pos_of(start) }),
+                None => {
+                    return Err(LexError::UnterminatedRegex {
+                        pos: self.byte_pos_of(start),
+                    });
+                }
             }
         }
         // Consume flags (e.g., /pattern/gi)
@@ -302,6 +318,32 @@ impl Lexer {
     }
 
     fn lex_ident(&mut self, start: usize) -> Result<Spanned, LexError> {
+        // Retain ordinary identifiers. Only consume punctuation in a pitch followed by an octave.
+        if matches!(self.peek_at(0), Some('A'..='G')) {
+            let mut offset = 1;
+            if matches!(self.peek_at(offset), Some('#' | 'b' | '♯' | '♭')) {
+                offset += 1;
+            }
+            if self.peek_at(offset) == Some('-') {
+                offset += 1;
+            }
+            if offset > 1 && self.peek_at(offset).is_some_and(|ch| ch.is_ascii_digit()) {
+                while self.peek_at(offset).is_some_and(|ch| ch.is_ascii_digit()) {
+                    offset += 1;
+                }
+                if !self
+                    .peek_at(offset)
+                    .is_some_and(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+                {
+                    let pitch: String = self.chars[start..start + offset].iter().collect();
+                    self.pos = start + offset;
+                    return Ok(self.spanned(
+                        Token::Ident(pitch.replace('♯', "#").replace('♭', "b")),
+                        start,
+                    ));
+                }
+            }
+        }
         while self.pos < self.chars.len() {
             let ch = self.chars[self.pos];
             if ch.is_ascii_alphanumeric() || ch == '_' {

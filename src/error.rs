@@ -3,6 +3,7 @@ use std::fmt;
 
 #[derive(Debug)]
 pub enum SongWalkerError {
+    Limit(&'static str),
     Lex(LexError),
     Parse(ParseError),
 }
@@ -30,6 +31,7 @@ pub enum ParseError {
 impl fmt::Display for SongWalkerError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            SongWalkerError::Limit(message) => f.write_str(message),
             SongWalkerError::Lex(e) => write!(f, "Lexer error: {e:?}"),
             SongWalkerError::Parse(e) => write!(f, "Parse error: {e:?}"),
         }
@@ -41,10 +43,14 @@ impl std::error::Error for SongWalkerError {}
 impl fmt::Display for LexError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            LexError::UnexpectedChar { ch, pos } => write!(f, "Unexpected char '{ch}' at pos {pos}"),
+            LexError::UnexpectedChar { ch, pos } => {
+                write!(f, "Unexpected char '{ch}' at pos {pos}")
+            }
             LexError::UnterminatedString { pos } => write!(f, "Unterminated string at pos {pos}"),
             LexError::UnterminatedRegex { pos } => write!(f, "Unterminated regex at pos {pos}"),
-            LexError::InvalidNumber { text, pos } => write!(f, "Invalid number '{text}' at pos {pos}"),
+            LexError::InvalidNumber { text, pos } => {
+                write!(f, "Invalid number '{text}' at pos {pos}")
+            }
         }
     }
 }

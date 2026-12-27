@@ -4,7 +4,8 @@
 //! and produces interleaved stereo f32 output. Supports oscillator synthesis,
 //! sample-based playback, and composite instruments via the preset registry.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
+use std::sync::Arc;
 
 use crate::compiler::{EndMode, EventKind, EventList, InstrumentConfig};
 
@@ -25,6 +26,7 @@ pub enum RegisteredPreset {
 }
 
 /// A unified voice that can be an oscillator, sampler, or composite.
+#[derive(Clone)]
 enum ActiveVoice {
     Oscillator(Voice),
     Sampler(SamplerVoice),
@@ -125,7 +127,10 @@ pub fn note_to_midi(note: &str) -> Option<i32> {
     let octave: i32 = octave_str.parse().ok()?;
 
     // MIDI note number: C4 = 60
-    Some((octave + 1) * 12 + semitone)
+    octave
+        .checked_add(1)?
+        .checked_mul(12)?
+        .checked_add(semitone)
 }
 
 /// Convert a MIDI note number to frequency using the given tuning pitch.
@@ -287,7 +292,168 @@ impl Default for MasterEffects {
     }
 }
 
+/// Stateful mono renderer for a finite event list. Output buffers are provided by the
+/// caller so pausing and continuing does not rebuild the voices or allocate an entire song.
+pub struct RenderCursor {
+    engine: AudioEngine,
+    scheduled: Vec<ScheduledNote>,
+    tuning_pitch: f64,
+    total_samples: usize,
+    position: usize,
+    next_note: usize,
+    voices: Vec<ActiveVoice>,
+    mixer: Mixer,
+    reverb: Option<Reverb>,
+    checkpoints: VecDeque<RenderCheckpoint>,
+    checkpoint_interval: usize,
+}
+
+struct RenderCheckpoint {
+    position: usize,
+    next_note: usize,
+    voices: Vec<ActiveVoice>,
+    reverb: Option<Reverb>,
+}
+
+impl RenderCursor {
+    const BLOCK_SIZE: usize = 128;
+    const MAX_CHECKPOINTS: usize = 32;
+
+    pub fn position(&self) -> usize {
+        self.position
+    }
+
+    pub fn remaining(&self) -> usize {
+        self.total_samples - self.position
+    }
+
+    /// Render up to the given buffer length and return the number of samples written.
+    pub fn render_into(&mut self, output: &mut [f64]) -> usize {
+        self.render_channels(output, None)
+    }
+
+    pub fn render_stereo_into(&mut self, left: &mut [f64], right: &mut [f64]) -> usize {
+        let frames = left.len().min(right.len());
+        self.render_channels(&mut left[..frames], Some(&mut right[..frames]))
+    }
+
+    fn render_channels(&mut self, output: &mut [f64], mut right: Option<&mut [f64]>) -> usize {
+        let target = self.position + output.len().min(self.remaining());
+        let start = self.position;
+        while self.position < target {
+            self.voices.retain(|voice| !voice.is_finished());
+            while let Some(note) = self.scheduled.get(self.next_note) {
+                if note.start_sample > self.position {
+                    break;
+                }
+                if self.voices.len() < self.engine.max_voices {
+                    self.voices
+                        .push(self.engine.start_voice(note, self.tuning_pitch));
+                }
+                self.next_note += 1;
+            }
+
+            let next_checkpoint = self.position.saturating_add(
+                self.checkpoint_interval - self.position % self.checkpoint_interval,
+            );
+            let mut end = target
+                .min(self.position.saturating_add(Self::BLOCK_SIZE))
+                .min(next_checkpoint);
+            if let Some(note) = self.scheduled.get(self.next_note) {
+                end = end.min(note.start_sample);
+            }
+            for voice in &mut self.voices {
+                let release = voice.release_sample();
+                if release == self.position {
+                    voice.note_off();
+                } else if release > self.position {
+                    end = end.min(release);
+                }
+            }
+
+            let count = end - self.position;
+            self.mixer.clear(count);
+            for voice in &mut self.voices {
+                for index in 0..count {
+                    self.mixer.add(index, voice.next_sample());
+                }
+            }
+            let range = self.position - start..end - start;
+            self.mixer.write_output(&mut output[range.clone()]);
+            if let Some(reverb) = &mut self.reverb {
+                for index in range {
+                    let mono = output[index] as f32;
+                    let (wet_left, wet_right) = reverb.process(mono, mono);
+                    output[index] = f64::from(wet_left);
+                    if let Some(right) = right.as_deref_mut() {
+                        right[index] = f64::from(wet_right);
+                    }
+                }
+            } else if let Some(right) = right.as_deref_mut() {
+                right[range.clone()].copy_from_slice(&output[range]);
+            }
+            self.position = end;
+            if self.position == next_checkpoint && self.position < self.total_samples {
+                self.store_checkpoint();
+            }
+        }
+        self.position - start
+    }
+
+    fn store_checkpoint(&mut self) {
+        if self
+            .checkpoints
+            .iter()
+            .any(|saved| saved.position == self.position)
+        {
+            return;
+        }
+        if self.checkpoints.len() == Self::MAX_CHECKPOINTS {
+            self.checkpoints.pop_front();
+        }
+        self.checkpoints.push_back(RenderCheckpoint {
+            position: self.position,
+            next_note: self.next_note,
+            voices: self.voices.clone(),
+            reverb: self.reverb.clone(),
+        });
+    }
+
+    /// Seek from the nearest retained voice and effect state, or replay from zero.
+    /// First-time long seeks should run outside the audio callback.
+    pub fn seek(&mut self, position: usize) {
+        let position = position.min(self.total_samples);
+        let checkpoint = self
+            .checkpoints
+            .iter()
+            .filter(|saved| saved.position <= position)
+            .max_by_key(|saved| saved.position);
+        if let Some(saved) =
+            checkpoint.filter(|saved| self.position > position || saved.position > self.position)
+        {
+            self.position = saved.position;
+            self.next_note = saved.next_note;
+            self.voices.clone_from(&saved.voices);
+            self.reverb.clone_from(&saved.reverb);
+        } else if self.position > position {
+            self.position = 0;
+            self.next_note = 0;
+            self.voices.clear();
+            if let Some(reverb) = &mut self.reverb {
+                reverb.clear();
+            }
+        }
+
+        let mut scratch = [0.0; Self::BLOCK_SIZE];
+        while self.position < position {
+            let count = (position - self.position).min(scratch.len());
+            self.render_into(&mut scratch[..count]);
+        }
+    }
+}
+
 /// The audio rendering engine.
+#[derive(Clone)]
 pub struct AudioEngine {
     pub sample_rate: f64,
     pub bpm: f64,
@@ -295,7 +461,7 @@ pub struct AudioEngine {
     pub tuning_pitch: f64,
     max_voices: usize,
     /// Registered presets, keyed by preset name (e.g. "FluidR3_GM/Acoustic Grand Piano").
-    preset_registry: HashMap<String, RegisteredPreset>,
+    preset_registry: HashMap<String, Arc<RegisteredPreset>>,
 }
 
 impl AudioEngine {
@@ -311,32 +477,42 @@ impl AudioEngine {
 
     /// Register a loaded sampler preset for use during rendering.
     pub fn register_preset(&mut self, name: String, sampler: Sampler) {
-        self.preset_registry.insert(name, RegisteredPreset::Sampler(sampler));
+        self.preset_registry
+            .insert(name, Arc::new(RegisteredPreset::Sampler(sampler)));
     }
 
     /// Register a composite instrument preset for use during rendering.
     pub fn register_composite(&mut self, name: String, composite: CompositeInstrument) {
-        self.preset_registry.insert(name, RegisteredPreset::Composite(composite));
+        self.preset_registry
+            .insert(name, Arc::new(RegisteredPreset::Composite(composite)));
     }
 
     /// Render an entire EventList to mono f64 samples.
     pub fn render(&self, event_list: &EventList) -> Vec<f64> {
-        // Extract BPM and tuning from events
-        let mut bpm = self.bpm;
-        let mut tuning_pitch = self.tuning_pitch;
-        for evt in &event_list.events {
-            if let EventKind::SetProperty { target, value } = &evt.kind {
-                if target == "track.beatsPerMinute" {
-                    if let Ok(v) = value.parse::<f64>() {
-                        bpm = v;
-                    }
-                } else if target == "track.tuningPitch" {
-                    if let Ok(v) = value.parse::<f64>() {
-                        tuning_pitch = v;
-                    }
-                }
-            }
-        }
+        let mut cursor = self.render_cursor(event_list);
+        let mut output = vec![0.0; cursor.remaining()];
+        cursor.render_into(&mut output);
+        output
+    }
+
+    pub fn render_cursor(&self, event_list: &EventList) -> RenderCursor {
+        self.render_cursor_with_reverb(event_list, None)
+    }
+
+    pub fn render_cursor_with_reverb(
+        &self,
+        event_list: &EventList,
+        room: Option<ReverbConfig>,
+    ) -> RenderCursor {
+        // Compiled and loaded packages already validate the common clock.
+        let timing =
+            crate::package::score_timing_with_defaults(event_list, self.bpm, self.tuning_pitch)
+                .unwrap_or(crate::package::ScoreTiming {
+                    bpm: self.bpm,
+                    tuning_hz: self.tuning_pitch,
+                });
+        let bpm = timing.bpm;
+        let tuning_pitch = timing.tuning_hz;
 
         let cursor_samples = {
             let seconds = event_list.total_beats * 60.0 / bpm;
@@ -384,7 +560,11 @@ impl AudioEngine {
         let total_samples = match event_list.end_mode {
             EndMode::Gate => {
                 // End at the latest gate-off (release_sample)
-                let max_gate = scheduled.iter().map(|n| n.release_sample).max().unwrap_or(0);
+                let max_gate = scheduled
+                    .iter()
+                    .map(|n| n.release_sample)
+                    .max()
+                    .unwrap_or(0);
                 cursor_samples.max(max_gate)
             }
             EndMode::Release => {
@@ -413,118 +593,62 @@ impl AudioEngine {
             }
         };
 
-        // Render in blocks
-        let block_size = 128;
-        let mut mixer = Mixer::new();
-        let mut voices: Vec<ActiveVoice> = Vec::new();
-        let mut output = vec![0.0_f64; total_samples];
-        let mut next_note_idx = 0;
+        RenderCursor {
+            engine: self.clone(),
+            scheduled,
+            tuning_pitch,
+            total_samples,
+            position: 0,
+            next_note: 0,
+            voices: Vec::with_capacity(self.max_voices),
+            mixer: Mixer::new(),
+            reverb: room.map(|room| {
+                Reverb::with_params(self.sample_rate, room.room_size, room.damping, room.mix)
+            }),
+            checkpoints: VecDeque::new(),
+            checkpoint_interval: ((self.sample_rate * 15.0) as usize).max(1),
+        }
+    }
 
-        let mut block_start = 0;
-        while block_start < total_samples {
-            let block_end = (block_start + block_size).min(total_samples);
-            let this_block = block_end - block_start;
-
-            // Activate new notes that start in this block
-            while next_note_idx < scheduled.len()
-                && scheduled[next_note_idx].start_sample < block_end
-            {
-                let note = &scheduled[next_note_idx];
-                if voices.len() < self.max_voices {
-                    // Check if this note references a preset
-                    let voice = if let Some(ref preset_name) = note.instrument.preset_ref {
-                        if let Some(preset) = self.preset_registry.get(preset_name) {
-                            let midi_note = note_to_midi_from_freq(note.frequency, tuning_pitch);
-                            match preset {
-                                RegisteredPreset::Sampler(sampler) => {
-                                    // Use sampler voice
-                                    if let Some(zone) = sampler.find_zone(midi_note) {
-                                        let mut sv = SamplerVoice::new(
-                                            zone,
-                                            midi_note,
-                                            note.velocity,
-                                            tuning_pitch,
-                                            self.sample_rate,
-                                        );
-                                        sv.release_sample = note.release_sample;
-                                        ActiveVoice::Sampler(sv)
-                                    } else {
-                                        // No matching zone — fall back to oscillator
-                                        let mut v = Voice::with_config(self.sample_rate, &note.instrument);
-                                        v.release_sample = note.release_sample;
-                                        v.note_on(note.frequency, note.velocity);
-                                        ActiveVoice::Oscillator(v)
-                                    }
-                                }
-                                RegisteredPreset::Composite(composite) => {
-                                    // Use composite voice(s)
-                                    let sub_voices = composite.trigger_note(
-                                        midi_note,
-                                        note.velocity,
-                                        tuning_pitch,
-                                        self.sample_rate,
-                                    );
-                                    if sub_voices.is_empty() {
-                                        // No voices triggered — fall back to oscillator
-                                        let mut v = Voice::with_config(self.sample_rate, &note.instrument);
-                                        v.release_sample = note.release_sample;
-                                        v.note_on(note.frequency, note.velocity);
-                                        ActiveVoice::Oscillator(v)
-                                    } else {
-                                        ActiveVoice::Composite(sub_voices, note.release_sample)
-                                    }
-                                }
-                            }
-                        } else {
-                            // Preset not in registry — fall back to oscillator
-                            let mut v = Voice::with_config(self.sample_rate, &note.instrument);
-                            v.release_sample = note.release_sample;
-                            v.note_on(note.frequency, note.velocity);
-                            ActiveVoice::Oscillator(v)
-                        }
-                    } else {
-                        // No preset ref — standard oscillator voice
-                        let mut v = Voice::with_config(self.sample_rate, &note.instrument);
-                        v.release_sample = note.release_sample;
-                        v.note_on(note.frequency, note.velocity);
-                        ActiveVoice::Oscillator(v)
-                    };
-                    voices.push(voice);
+    fn start_voice(&self, note: &ScheduledNote, tuning_pitch: f64) -> ActiveVoice {
+        if let Some(preset) = note
+            .instrument
+            .preset_ref
+            .as_ref()
+            .and_then(|name| self.preset_registry.get(name))
+        {
+            let midi_note = note_to_midi_from_freq(note.frequency, tuning_pitch);
+            match preset.as_ref() {
+                RegisteredPreset::Sampler(sampler) => {
+                    if let Some(zone) = sampler.find_zone(midi_note) {
+                        let mut voice = SamplerVoice::new(
+                            zone,
+                            midi_note,
+                            note.velocity,
+                            tuning_pitch,
+                            self.sample_rate,
+                        );
+                        voice.release_sample = note.release_sample;
+                        return ActiveVoice::Sampler(voice);
+                    }
                 }
-                next_note_idx += 1;
-            }
-
-            // Check for note releases — each voice carries its own release_sample
-            for voice in voices.iter_mut() {
-                if voice.release_sample() >= block_start && voice.release_sample() < block_end {
-                    voice.note_off();
-                }
-            }
-
-            // Render voices into mixer
-            mixer.clear(this_block);
-            for voice in voices.iter_mut() {
-                if !voice.is_finished() {
-                    for i in 0..this_block {
-                        let sample = voice.next_sample();
-                        mixer.add(i, sample);
+                RegisteredPreset::Composite(composite) => {
+                    let voices = composite.trigger_note(
+                        midi_note,
+                        note.velocity,
+                        tuning_pitch,
+                        self.sample_rate,
+                    );
+                    if !voices.is_empty() {
+                        return ActiveVoice::Composite(voices, note.release_sample);
                     }
                 }
             }
-
-            // Copy mixer output to main buffer
-            let mixed = mixer.output();
-            for (i, &s) in mixed.iter().enumerate() {
-                output[block_start + i] = s;
-            }
-
-            // Remove finished voices
-            voices.retain(|v| !v.is_finished());
-
-            block_start = block_end;
         }
-
-        output
+        let mut voice = Voice::with_config(self.sample_rate, &note.instrument);
+        voice.release_sample = note.release_sample;
+        voice.note_on(note.frequency, note.velocity);
+        ActiveVoice::Oscillator(voice)
     }
 
     /// Render to stereo f32 samples with optional master effects.
@@ -661,6 +785,50 @@ mod tests {
             total_beats: 2.0,
             end_mode: EndMode::Gate,
         }
+    }
+
+    #[test]
+    fn short_note_started_and_released_inside_a_block_is_audible() {
+        let mut song = make_simple_song();
+        song.events.truncate(2);
+        song.events[1].time = 150.0 / 4_000.0;
+        let EventKind::Note { gate, .. } = &mut song.events[1].kind else {
+            unreachable!();
+        };
+        *gate = 64.0 / 4_000.0;
+        song.total_beats = 256.0 / 4_000.0;
+        let samples = AudioEngine::new(8_000.0).render(&song);
+        assert!(samples[..150].iter().all(|sample| *sample == 0.0));
+        assert!(samples[150..214].iter().any(|sample| sample.abs() > 0.01));
+    }
+
+    #[test]
+    fn resumed_and_seeked_windows_match_continuous_playback() {
+        let mut song = make_simple_song();
+        // The second voice joins while the first voice is still sustained.
+        song.events[2].time = 0.53;
+        song.end_mode = EndMode::Release;
+        let engine = AudioEngine::new(8_000.0);
+        let uninterrupted = engine.render(&song);
+        let mut cursor = engine.render_cursor(&song);
+        let mut first = vec![0.0; 2_913];
+        assert_eq!(cursor.render_into(&mut first), first.len());
+        assert_eq!(first, uninterrupted[..2_913]);
+
+        let mut window = [0.0; 217];
+        assert_eq!(cursor.render_into(&mut window), window.len());
+        assert_eq!(window, uninterrupted[2_913..3_130]);
+
+        for position in [4_171, 2_403, 5_903, 0] {
+            cursor.seek(position);
+            assert_eq!(cursor.position(), position);
+            assert_eq!(cursor.render_into(&mut window), window.len());
+            assert_eq!(window, uninterrupted[position..position + window.len()]);
+        }
+
+        cursor.seek(usize::MAX);
+        assert_eq!(cursor.position(), uninterrupted.len());
+        assert_eq!(cursor.render_into(&mut window), 0);
     }
 
     #[test]
@@ -948,7 +1116,7 @@ mod tests {
     #[test]
     fn render_with_sampler_preset() {
         // Verify the engine uses SamplerVoice when a preset is registered
-        use crate::dsp::sampler::{LoadedZone, Sampler, SampleBuffer};
+        use crate::dsp::sampler::{LoadedZone, SampleBuffer, Sampler};
 
         let sample_rate = 44100;
         let mut engine = AudioEngine::new(sample_rate as f64);
@@ -1053,8 +1221,8 @@ mod tests {
     #[test]
     fn render_with_composite_layer_preset() {
         // Verify the engine uses CompositeVoice for layer mode presets
-        use crate::dsp::sampler::{LoadedZone, Sampler, SampleBuffer};
-        use crate::dsp::composite::{CompositeInstrument, CompositeChild};
+        use crate::dsp::composite::{CompositeChild, CompositeInstrument};
+        use crate::dsp::sampler::{LoadedZone, SampleBuffer, Sampler};
 
         let sample_rate = 44100;
         let mut engine = AudioEngine::new(sample_rate as f64);
@@ -1095,7 +1263,7 @@ mod tests {
         let song = EventList {
             events: vec![Event {
                 time: 0.0,
-                    track_name: None,
+                track_name: None,
                 kind: EventKind::Note {
                     pitch: "A4".to_string(),
                     velocity: 100.0,
@@ -1123,7 +1291,7 @@ mod tests {
     #[test]
     fn render_with_composite_oscillator_layer() {
         // Verify composite can layer oscillators
-        use crate::dsp::composite::{CompositeInstrument, CompositeChild};
+        use crate::dsp::composite::{CompositeChild, CompositeInstrument};
 
         let sample_rate = 44100;
         let mut engine = AudioEngine::new(sample_rate as f64);
@@ -1152,7 +1320,7 @@ mod tests {
         let song = EventList {
             events: vec![Event {
                 time: 0.0,
-                    track_name: None,
+                track_name: None,
                 kind: EventKind::Note {
                     pitch: "C4".to_string(),
                     velocity: 100.0,
@@ -1180,8 +1348,8 @@ mod tests {
     #[test]
     fn render_with_composite_split_mode() {
         // Verify composite split mode routes notes to correct children
-        use crate::dsp::sampler::{LoadedZone, Sampler, SampleBuffer};
-        use crate::dsp::composite::{CompositeInstrument, CompositeChild};
+        use crate::dsp::composite::{CompositeChild, CompositeInstrument};
+        use crate::dsp::sampler::{LoadedZone, SampleBuffer, Sampler};
 
         let sample_rate = 44100;
         let mut engine = AudioEngine::new(sample_rate as f64);
@@ -1223,7 +1391,7 @@ mod tests {
         let song = EventList {
             events: vec![Event {
                 time: 0.0,
-                    track_name: None,
+                track_name: None,
                 kind: EventKind::Note {
                     pitch: "C4".to_string(),
                     velocity: 100.0,

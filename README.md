@@ -41,7 +41,7 @@ track melody(inst) {
 - **Minimalist notation** — `C4 /4` plays middle C for a quarter beat
 - **Instruments** — built-in oscillator presets with ADSR envelopes
 - **Independent tracks** — reusable phrases that receive instruments via parameters
-- **Control flow** — `for` loops, variables, nested track calls
+- **Control flow** — bounded integer loops, numeric constants, and nested track calls
 - **Modifiers** — velocity (`*90`), audible duration (`@1/4`), rests (standalone numbers)
 - **Chords** — simultaneous notes in one step
 - **Pure Rust DSP** — deterministic audio across all platforms (anti-aliased PolyBLEP oscillators, ADSR envelopes, biquad filters)
@@ -81,7 +81,7 @@ cargo run --manifest-path songwalker_cli/Cargo.toml -- --ast song.sw
 
 ```bash
 # Run Rust tests (68 tests)
-cd songwalker_core && cargo test
+cd songwalker_core && cargo test --locked
 
 # Build WASM
 cd songwalker_core && wasm-pack build --target web --out-dir ../songwalker_web/src/wasm
@@ -127,13 +127,14 @@ name();     // call the track
 ```
 track.beatsPerMinute = 140;
 track.noteLength = 1/4;
-const synth = Oscillator({type: 'square', attack: 0.01, release: 0.2});
+const swell = 4;
+const synth = Oscillator({type: 'square', attack: swell, release: 6, gain: 0.35});
 ```
 
 ### Instruments
 
 Instruments are created with `Oscillator({...})` and passed to tracks via parameters.
-Tracks are **independent** — they inherit parent state (BPM, instrument, noteLength) and can override it locally. Best practice is to pass instruments as parameters for reusable, portable tracks.
+Tracks inherit the instrument and default note length and can override them locally. A finite score has one tempo and tuning at beat zero. Best practice is to pass instruments as parameters for reusable, portable tracks.
 
 ```
 const lead = Oscillator({type: 'sawtooth', attack: 0.01, release: 0.4});
@@ -157,9 +158,16 @@ track bassline(inst) {
 
 **ADSR envelope options:** `attack`, `decay`, `sustain`, `release` (in seconds/level)
 
-**Other options:** `detune` (cents), `mixer` (gain level)
+**Other options** include `detune` in cents and `gain` from 0 to 1. `mixer` is a compatibility spelling of `gain`.
 
 String shorthand is also supported: `track.instrument = 'square';`
+
+## Finite score and playback
+
+- `[C4, E4]*8@1/8 /4` plays both notes quietly for one eighth of a beat and advances by a quarter beat. A note's explicit velocity takes precedence over the chord velocity. `@1 /8` separates a one-beat gate from the eighth-beat step.
+- `for (let i = 0; i < 3; i++) { C4 1 }` is a bounded compile-time repeat. Dynamic conditions and callbacks require a runtime playback plan.
+- The score package stores resolved timing, notes, and resource references. The browser and native cursor can synthesize bounded PCM blocks. A seek restores sounding notes and effects from the nearest retained cursor checkpoint, or replays from zero.
+- The CLI can serve an oscillator-only `.sw` or packaged score as an M3U source. A Music receiver may fetch a WAV byte range, which the host synthesizes on demand. The source does not require a pre-rendered audio file.
 
 ## Architecture
 

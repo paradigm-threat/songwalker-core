@@ -1,6 +1,6 @@
 use crate::ast::*;
 use crate::error::ParseError;
-use crate::token::{token_to_string, Spanned, Token};
+use crate::token::{Spanned, Token, token_to_string};
 
 pub struct Parser {
     tokens: Vec<Spanned>,
@@ -430,12 +430,13 @@ impl Parser {
         self.expect(&Token::RBracket)?;
 
         // Parse optional modifiers on the whole chord
-        let (_, audible_duration) = self.parse_modifiers()?;
+        let (velocity, audible_duration) = self.parse_modifiers()?;
         let step_duration = self.try_parse_duration()?;
         let end_span = self.tokens[self.pos.saturating_sub(1)].span.end;
 
         Ok(TrackStatement::Chord {
             notes,
+            velocity,
             audible_duration,
             step_duration,
             span_start: start_span,
@@ -445,13 +446,10 @@ impl Parser {
 
     fn parse_chord_note(&mut self) -> Result<ChordNote, ParseError> {
         let pitch = self.expect_ident()?;
-        let audible_duration = if self.eat(&Token::At) {
-            Some(self.parse_duration_expr()?)
-        } else {
-            None
-        };
+        let (velocity, audible_duration) = self.parse_modifiers()?;
         Ok(ChordNote {
             pitch,
+            velocity,
             audible_duration,
         })
     }
@@ -507,8 +505,6 @@ impl Parser {
         };
 
         let duration = if self.eat(&Token::At) {
-            // After @, parse a simple duration (no greedy fractions).
-            // `@1/4` is uncommon; use `@/4` for inverse or `@4` for beats.
             Some(self.parse_simple_duration()?)
         } else {
             None
@@ -526,7 +522,18 @@ impl Parser {
                 Ok(DurationExpr::Inverse(n))
             }
             Token::Number(n) => {
-                self.advance();
+                let number = self.advance();
+                // A contiguous @1/8 is a gate. In @1 /8 the spaced slash starts the step.
+                if self.check(&Token::Slash) && self.span().start == number.span.end {
+                    let slash = self.advance();
+                    if let Token::Number(m) = self.peek() {
+                        if self.span().start == slash.span.end {
+                            self.advance();
+                            return Ok(DurationExpr::Fraction(n, m));
+                        }
+                    }
+                    self.pos -= 1;
+                }
                 Ok(DurationExpr::Beats(n))
             }
             Token::Dot => {
@@ -549,9 +556,7 @@ impl Parser {
     /// Try to parse an optional duration expression (step duration).
     fn try_parse_duration(&mut self) -> Result<Option<DurationExpr>, ParseError> {
         match self.peek() {
-            Token::Slash | Token::Number(_) | Token::Dot => {
-                Ok(Some(self.parse_duration_expr()?))
-            }
+            Token::Slash | Token::Number(_) | Token::Dot => Ok(Some(self.parse_duration_expr()?)),
             _ => Ok(None),
         }
     }
@@ -612,6 +617,10 @@ impl Parser {
 
     fn parse_expr(&mut self) -> Result<Expr, ParseError> {
         match self.peek() {
+            Token::Minus => {
+                self.advance();
+                Ok(Expr::Number(-self.expect_number()?))
+            }
             Token::Number(n) => {
                 self.advance();
                 // Check for fraction
@@ -708,7 +717,7 @@ impl Parser {
                     expected: "property name (identifier or string)".into(),
                     found: self.peek(),
                     span: self.span(),
-                })
+                });
             }
         };
         self.expect(&Token::Colon)?;
