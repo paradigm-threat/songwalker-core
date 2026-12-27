@@ -137,8 +137,8 @@ track echo() { A4 1 }
         assert!(current.contains("    .\n    // rest"));
         assert_eq!(migrate_source(&current).unwrap(), current);
         let before = compile_for_editor(&crate::parse_dialect(legacy, true).unwrap()).unwrap();
-        assert!(crate::parse_dialect(legacy, false).is_err());
-        let after = compile_for_editor(&crate::parse_dialect(&current, false).unwrap()).unwrap();
+        assert!(crate::parse(legacy).is_err());
+        let after = compile_for_editor(&crate::parse(&current).unwrap()).unwrap();
         assert_eq!(before.score.total_beats, after.score.total_beats);
         fn note_timing(score: &crate::compiler::EventList) -> Vec<(&str, f64, f64)> {
             score.events.iter().filter_map(|event| {
@@ -162,6 +162,7 @@ track echo() { A4 1 }
         assert_eq!(migrate_source(source).unwrap(), source);
         let source = "score();\ntrack score() { rest() 2 }\ntrack rest() { track.instrument = \"sine\"; A4 1 }";
         assert_eq!(migrate_source(source).unwrap(), source);
+        assert!(crate::package::SongPackage::compile(source).is_ok());
     }
 
     #[test]
@@ -211,6 +212,8 @@ track echo() { A4 1 }
             .find(|file| file.path == "samples/linked.wav")
             .unwrap();
         assert_eq!(link.sha256, "12".repeat(32));
+        assert_eq!(link.size, 78);
+        assert_eq!(link.reference.as_deref(), Some("./samples/linked.wav"));
         assert!(
             matches!(&link.storage, Storage::External { url } if url == "https://music.example.org/linked.wav")
         );

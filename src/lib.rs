@@ -52,7 +52,7 @@ pub fn core_version() -> String {
 
 /// Parse a `.sw` source string into a `Program` AST.
 pub fn parse(input: &str) -> Result<ast::Program, SongWalkerError> {
-    parse_dialect(input, true)
+    parse_dialect(input, false)
 }
 
 pub(crate) fn parse_dialect(input: &str, legacy_rests: bool) -> Result<ast::Program, SongWalkerError> {
