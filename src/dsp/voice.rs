@@ -12,6 +12,7 @@ pub struct Voice {
     pub envelope: Envelope,
     /// Velocity gain [0, 1].
     pub velocity: f64,
+    gain: f64,
     /// Sample offset when this voice should be released (gate off).
     pub release_sample: usize,
     /// Whether this voice has been released and envelope is done.
@@ -35,6 +36,7 @@ impl Voice {
             oscillator: Oscillator::new(Waveform::Triangle, sample_rate),
             envelope: Envelope::new(sample_rate),
             velocity: 1.0,
+            gain: 1.0,
             release_sample: usize::MAX,
             finished: false,
         }
@@ -66,6 +68,7 @@ impl Voice {
             oscillator: osc,
             envelope: env,
             velocity: 1.0,
+            gain: config.mixer.unwrap_or(1.0).clamp(0.0, 1.0),
             release_sample: usize::MAX,
             finished: false,
         }
@@ -98,7 +101,7 @@ impl Voice {
             self.finished = true;
         }
 
-        osc * env * self.velocity
+        osc * env * self.velocity * self.gain
     }
 
     /// Is this voice done (envelope finished)?

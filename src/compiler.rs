@@ -1,4 +1,9 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+
+pub(crate) const MAX_SCORE_EVENTS: usize = 100_000;
+const MAX_TRACK_DEPTH: usize = 32;
+const MAX_EXPANSION_STEPS: usize = 200_000;
+const MAX_LOOP_ITERATIONS: usize = 10_000;
 use serde::{Deserialize, Serialize};
 
 use crate::ast::*;
@@ -161,6 +166,9 @@ struct CompileCtx {
     track_defs: Vec<TrackDef>,
     /// Song-level const bindings: `const name = Oscillator({...})`.
     consts: HashMap<String, InstrumentConfig>,
+    numbers: HashMap<String, f64>,
+    track_stack: Vec<String>,
+    expansion_steps: usize,
     /// Active parameter bindings during track body compilation.
     param_bindings: HashMap<String, InstrumentConfig>,
 }
@@ -172,7 +180,7 @@ struct TrackDef {
 }
 
 impl CompileCtx {
-    fn new(_strict: bool) -> Self {
+    fn new() -> Self {
         CompileCtx {
             default_note_length: 1.0, // default: 1 beat
             end_mode: EndMode::Tail,
@@ -183,16 +191,34 @@ impl CompileCtx {
             events: Vec::new(),
             track_defs: Vec::new(),
             consts: HashMap::new(),
+            numbers: HashMap::new(),
+            track_stack: Vec::new(),
+            expansion_steps: 0,
             param_bindings: HashMap::new(),
         }
     }
 
-    fn emit(&mut self, kind: EventKind) {
+    fn emit(&mut self, kind: EventKind) -> Result<(), String> {
+        if self.events.len() >= MAX_SCORE_EVENTS {
+            return Err("Songwalker event count exceeds the finite score budget".into());
+        }
+        if !self.cursor.is_finite() || self.cursor < 0.0 {
+            return Err("Invalid beat position".into());
+        }
         self.events.push(Event {
             time: self.cursor,
             kind,
             track_name: self.current_track_name.clone(),
         });
+        Ok(())
+    }
+
+    fn step(&mut self) -> Result<(), String> {
+        self.expansion_steps += 1;
+        if self.expansion_steps > MAX_EXPANSION_STEPS {
+            return Err("Songwalker compile expansion exceeds the finite score budget".into());
+        }
+        Ok(())
     }
 
     fn resolve_duration(&self, dur: &Option<DurationExpr>) -> f64 {
@@ -226,26 +252,20 @@ fn expr_to_string(expr: &Expr) -> String {
 
 // ── Public API ──────────────────────────────────────────────
 
-/// Compile a parsed Program into a flat EventList.
-///
-/// Phase 1: Compiles a single-pass arrangement. Tracks are inlined,
-/// for-loops are unrolled, and the output is a flat timeline.
+/// Compile a parsed program into one validated, finite event list.
 pub fn compile(program: &Program) -> Result<EventList, String> {
-    compile_inner(program, false)
-}
-
-/// Compile with strict validation (editor mode).
-/// Errors if a note is played before track.instrument is set.
-pub fn compile_strict(program: &Program) -> Result<EventList, String> {
-    compile_inner(program, true)
-}
-
-fn compile_inner(program: &Program, strict: bool) -> Result<EventList, String> {
-    let mut ctx = CompileCtx::new(strict);
+    let mut ctx = CompileCtx::new();
+    let mut definitions = HashSet::new();
 
     // First pass: collect track definitions.
     for stmt in &program.statements {
-        if let Statement::TrackDef { name, params, body, .. } = stmt {
+        if let Statement::TrackDef {
+            name, params, body, ..
+        } = stmt
+        {
+            if !definitions.insert(name) {
+                return Err(format!("Duplicate track '{name}'"));
+            }
             ctx.track_defs.push(TrackDef {
                 name: name.clone(),
                 params: params.clone(),
@@ -259,16 +279,23 @@ fn compile_inner(program: &Program, strict: bool) -> Result<EventList, String> {
         compile_statement(&mut ctx, stmt)?;
     }
 
-    ctx.events.sort_by(|a, b| a.time.partial_cmp(&b.time).unwrap());
-
-    Ok(EventList {
+    ctx.events.sort_by(|a, b| a.time.total_cmp(&b.time));
+    let score = EventList {
         total_beats: ctx.cursor.max(ctx.max_cursor),
         events: ctx.events,
         end_mode: ctx.end_mode,
-    })
+    };
+    crate::package::validate_score(&score)?;
+    Ok(score)
+}
+
+/// Compatibility entry point for the editor. Editor and playback validate identically.
+pub fn compile_strict(program: &Program) -> Result<EventList, String> {
+    compile(program)
 }
 
 fn compile_statement(ctx: &mut CompileCtx, stmt: &Statement) -> Result<(), String> {
+    ctx.step()?;
     match stmt {
         Statement::TrackDef { .. } => {
             // Already collected in first pass; skip.
@@ -281,295 +308,294 @@ fn compile_statement(ctx: &mut CompileCtx, stmt: &Statement) -> Result<(), Strin
             args,
             step,
             ..
-        } => {
-            inline_track_call(ctx, name, velocity, play_duration, args, step)
-        }
+        } => inline_track_call(ctx, name, velocity, play_duration, args, step),
         Statement::ConstDecl { name, value, .. } => {
-            // Resolve the expression to an InstrumentConfig and store it.
+            if ctx.consts.contains_key(name) || ctx.numbers.contains_key(name) {
+                return Err(format!("Duplicate constant '{name}'"));
+            }
+            if let Some(number) = numeric_value(ctx, value) {
+                if !number.is_finite() {
+                    return Err(format!("Constant '{name}' must be finite"));
+                }
+                ctx.numbers.insert(name.clone(), number);
+                return Ok(());
+            }
             let config = evaluate_instrument_expr(ctx, value)?;
             // Emit a PresetRef event if this references an external preset.
             if let Some(ref preset_name) = config.preset_ref {
-                ctx.events.push(Event {
-                    time: 0.0,
-                    kind: EventKind::PresetRef {
-                        name: preset_name.clone(),
-                    },
-                    track_name: ctx.current_track_name.clone(),
-                });
+                ctx.emit(EventKind::PresetRef {
+                    name: preset_name.clone(),
+                })?;
             }
             ctx.consts.insert(name.clone(), config);
             Ok(())
         }
-        Statement::Assignment { target, value, .. } => {
-            compile_assignment(ctx, target, value)
-        }
+        Statement::Assignment { target, value, .. } => compile_assignment(ctx, target, value),
         Statement::Comment(_) => Ok(()),
     }
 }
 
-/// Evaluate an expression to an InstrumentConfig.
+fn numeric_value(ctx: &CompileCtx, expr: &Expr) -> Option<f64> {
+    match expr {
+        Expr::Number(value) => Some(*value),
+        Expr::Identifier(name) => ctx.numbers.get(name).copied(),
+        _ => None,
+    }
+}
+
+fn oscillator(ctx: &CompileCtx, argument: Option<&Expr>) -> Result<InstrumentConfig, String> {
+    let mut config = InstrumentConfig::default();
+    let Some(argument) = argument else {
+        return Ok(config);
+    };
+    let Expr::ObjectLit(properties) = argument else {
+        return Err("Oscillator expects a configuration object".into());
+    };
+    let mut keys = HashSet::new();
+    for (key, value) in properties {
+        let canonical = if key == "gain" { "mixer" } else { key.as_str() };
+        if !keys.insert(canonical) {
+            return Err(format!("Duplicate oscillator property '{key}'"));
+        }
+        if key == "type" {
+            let Expr::StringLit(waveform) = value else {
+                return Err("Oscillator type must be a waveform name".into());
+            };
+            config.waveform.clone_from(waveform);
+            continue;
+        }
+        let value = numeric_value(ctx, value)
+            .ok_or_else(|| format!("Oscillator '{key}' needs a number or numeric constant"))?;
+        match canonical {
+            "attack" => config.attack = Some(value),
+            "decay" => config.decay = Some(value),
+            "sustain" => config.sustain = Some(value),
+            "release" => config.release = Some(value),
+            "detune" => config.detune = Some(value),
+            "mixer" => config.mixer = Some(value),
+            _ => return Err(format!("Unknown oscillator property '{key}'")),
+        }
+    }
+    crate::package::validate_instrument(&config)?;
+    Ok(config)
+}
+
 fn evaluate_instrument_expr(ctx: &CompileCtx, expr: &Expr) -> Result<InstrumentConfig, String> {
     match expr {
-        Expr::FunctionCall { function, args } => {
-            match function.as_str() {
-                "Oscillator" => {
-                    let mut config = InstrumentConfig::default();
-                    // First arg should be an ObjectLit with config keys.
-                    if let Some(Expr::ObjectLit(pairs)) = args.first() {
-                        for (key, value) in pairs {
-                            match key.as_str() {
-                                "type" => {
-                                    if let Expr::StringLit(s) = value {
-                                        config.waveform = s.clone();
-                                    }
-                                }
-                                "attack" => {
-                                    if let Expr::Number(n) = value {
-                                        config.attack = Some(*n);
-                                    }
-                                }
-                                "decay" => {
-                                    if let Expr::Number(n) = value {
-                                        config.decay = Some(*n);
-                                    }
-                                }
-                                "sustain" => {
-                                    if let Expr::Number(n) = value {
-                                        config.sustain = Some(*n);
-                                    }
-                                }
-                                "release" => {
-                                    if let Expr::Number(n) = value {
-                                        config.release = Some(*n);
-                                    }
-                                }
-                                "detune" => {
-                                    if let Expr::Number(n) = value {
-                                        config.detune = Some(*n);
-                                    }
-                                }
-                                "mixer" => {
-                                    if let Expr::Number(n) = value {
-                                        config.mixer = Some(*n);
-                                    }
-                                }
-                                _ => {} // ignore unknown keys
-                            }
-                        }
-                    }
-                    Ok(config)
-                }
-                "loadPreset" => {
-                    // loadPreset("name") — resolve preset by name.
-                    // Currently produces a default config; runtime preloading
-                    // uses extract_preset_refs() to discover references.
-                    let mut config = InstrumentConfig::default();
-                    if let Some(Expr::StringLit(preset_name)) = args.first() {
-                        config.preset_ref = Some(preset_name.clone());
-                        // If the preset name looks like an oscillator type, use it
-                        match preset_name.as_str() {
-                            "Oscillator" => {
-                                if let Some(Expr::ObjectLit(pairs)) = args.get(1) {
-                                    for (key, value) in pairs {
-                                        match key.as_str() {
-                                            "type" => {
-                                                if let Expr::StringLit(s) = value {
-                                                    config.waveform = s.clone();
-                                                }
-                                            }
-                                            "attack" => {
-                                                if let Expr::Number(n) = value {
-                                                    config.attack = Some(*n);
-                                                }
-                                            }
-                                            "decay" => {
-                                                if let Expr::Number(n) = value {
-                                                    config.decay = Some(*n);
-                                                }
-                                            }
-                                            "sustain" => {
-                                                if let Expr::Number(n) = value {
-                                                    config.sustain = Some(*n);
-                                                }
-                                            }
-                                            "release" => {
-                                                if let Expr::Number(n) = value {
-                                                    config.release = Some(*n);
-                                                }
-                                            }
-                                            "detune" => {
-                                                if let Expr::Number(n) = value {
-                                                    config.detune = Some(*n);
-                                                }
-                                            }
-                                            "mixer" => {
-                                                if let Expr::Number(n) = value {
-                                                    config.mixer = Some(*n);
-                                                }
-                                            }
-                                            _ => {}
-                                        }
-                                    }
-                                }
-                            }
-                            _ => {
-                                // External preset — will be loaded at runtime
-                            }
-                        }
-                    }
-                    Ok(config)
-                }
-                _ => Err(format!("Unknown instrument preset '{function}'.")),
-            }
+        Expr::FunctionCall { function, args } if function == "Oscillator" && args.len() <= 1 => {
+            oscillator(ctx, args.first())
         }
-        Expr::Identifier(name) => {
-            // Look up in param_bindings first, then consts.
-            if let Some(cfg) = ctx.param_bindings.get(name) {
-                Ok(cfg.clone())
-            } else if let Some(cfg) = ctx.consts.get(name) {
-                Ok(cfg.clone())
-            } else {
-                Err(format!("Unknown instrument '{name}'."))
+        Expr::FunctionCall { function, args } if function == "loadPreset" => {
+            let Some(Expr::StringLit(name)) = args.first() else {
+                return Err("loadPreset expects a quoted preset name".into());
+            };
+            if name == "Oscillator" && args.len() <= 2 {
+                return oscillator(ctx, args.get(1));
             }
-        }
-        Expr::StringLit(s) => {
-            // Shorthand: 'triangle', 'square', etc.
+            if args.len() != 1 {
+                return Err("An external preset takes its configuration from its manifest".into());
+            }
             Ok(InstrumentConfig {
-                waveform: s.clone(),
-                ..InstrumentConfig::default()
+                preset_ref: Some(name.clone()),
+                ..Default::default()
             })
         }
-        _ => Err(format!("Cannot resolve expression as instrument: {expr:?}")),
+        Expr::Identifier(name) => ctx
+            .param_bindings
+            .get(name)
+            .or_else(|| ctx.consts.get(name))
+            .cloned()
+            .ok_or_else(|| format!("Unknown instrument '{name}'")),
+        Expr::StringLit(waveform) => {
+            let config = InstrumentConfig {
+                waveform: waveform.clone(),
+                ..Default::default()
+            };
+            crate::package::validate_instrument(&config)?;
+            Ok(config)
+        }
+        Expr::FunctionCall { function, .. } => {
+            Err(format!("Unknown instrument preset '{function}'"))
+        }
+        _ => Err(format!("Expected a supported instrument, found {expr:?}")),
     }
 }
 
 /// Handle an assignment statement (works for both top-level and track body).
 fn compile_assignment(ctx: &mut CompileCtx, target: &str, value: &Expr) -> Result<(), String> {
-    if target == "track.beatsPerMinute" {
-        ctx.emit(EventKind::SetProperty {
-            target: target.to_string(),
-            value: expr_to_string(value),
-        });
-    } else if target == "track.tuningPitch" || target == "track.a4Frequency" {
-        // Emit as track.tuningPitch regardless of which alias was used.
-        ctx.emit(EventKind::SetProperty {
-            target: "track.tuningPitch".to_string(),
-            value: expr_to_string(value),
-        });
-    } else if target == "track.noteLength" || target == "track.duration" {
-        if let Expr::DurationLit(d) = value {
-            ctx.default_note_length = duration_to_beats(d, ctx.default_note_length);
-        } else if let Expr::Number(n) = value {
-            ctx.default_note_length = *n;
+    match target {
+        "track.beatsPerMinute" | "track.tuningPitch" | "track.a4Frequency" => {
+            let value =
+                numeric_value(ctx, value).ok_or_else(|| format!("{target} needs a number"))?;
+            let target = if target == "track.a4Frequency" {
+                "track.tuningPitch"
+            } else {
+                target
+            };
+            ctx.emit(EventKind::SetProperty {
+                target: target.into(),
+                value: value.to_string(),
+            })?;
         }
-    } else if target == "song.endMode" {
-        let mode_str = expr_to_string(value);
-        ctx.end_mode = match mode_str.as_str() {
-            "gate" => EndMode::Gate,
-            "release" => EndMode::Release,
-            "tail" => EndMode::Tail,
-            _ => {
-                return Err(format!(
-                    "Unknown song.endMode '{}'. Expected 'gate', 'release', or 'tail'.",
-                    mode_str
-                ));
-            }
-        };
-    } else if target == "track.instrument" {
-        // Resolve the value to an InstrumentConfig.
-        let config = evaluate_instrument_expr(ctx, value)?;
-        ctx.current_instrument = config;
-        ctx.emit(EventKind::SetProperty {
-            target: target.to_string(),
-            value: expr_to_string(value),
-        });
-    } else {
-        ctx.emit(EventKind::SetProperty {
-            target: target.to_string(),
-            value: expr_to_string(value),
-        });
+        "track.noteLength" | "track.duration" => {
+            ctx.default_note_length = match value {
+                Expr::DurationLit(duration) => duration_to_beats(duration, ctx.default_note_length),
+                _ => {
+                    numeric_value(ctx, value).ok_or_else(|| format!("{target} needs a duration"))?
+                }
+            };
+            valid_duration(ctx.default_note_length)?;
+        }
+        "song.endMode" => {
+            ctx.end_mode = match expr_to_string(value).as_str() {
+                "gate" => EndMode::Gate,
+                "release" => EndMode::Release,
+                "tail" => EndMode::Tail,
+                _ => return Err("song.endMode expects 'gate', 'release', or 'tail'".into()),
+            };
+        }
+        "track.instrument" => {
+            ctx.current_instrument = evaluate_instrument_expr(ctx, value)?;
+            ctx.emit(EventKind::SetProperty {
+                target: target.into(),
+                value: expr_to_string(value),
+            })?;
+        }
+        _ => return Err(format!("Unsupported Songwalker property '{target}'")),
     }
     Ok(())
+}
+
+fn valid_duration(value: f64) -> Result<(), String> {
+    if value.is_finite() && value >= 0.0 {
+        Ok(())
+    } else {
+        Err("Duration must be finite and nonnegative".into())
+    }
 }
 
 /// Inline a track call: resolve args → params, save/restore scope, compile body.
 fn inline_track_call(
     ctx: &mut CompileCtx,
     name: &str,
-    _velocity: &Option<f64>,
+    velocity: &Option<f64>,
     play_duration: &Option<DurationExpr>,
     args: &[Expr],
     step: &Option<DurationExpr>,
 ) -> Result<(), String> {
-    let track_body = ctx
+    ctx.step()?;
+    if ctx.track_stack.len() >= MAX_TRACK_DEPTH || ctx.track_stack.iter().any(|track| track == name)
+    {
+        return Err(format!(
+            "Track nesting or recursion exceeds the budget at '{name}'"
+        ));
+    }
+    let (params, body) = ctx
         .track_defs
         .iter()
-        .find(|td| td.name == name)
-        .map(|td| (td.params.clone(), td.body.clone()));
+        .find(|track| track.name == name)
+        .map(|track| (track.params.clone(), track.body.clone()))
+        .ok_or_else(|| format!("Unknown track '{name}'"))?;
+    if args.len() != params.len() {
+        return Err(format!(
+            "Track '{name}' expects {} arguments, found {}",
+            params.len(),
+            args.len()
+        ));
+    }
 
-    if let Some((params, body)) = track_body {
-        // Save parent scope.
-        let saved_cursor = ctx.cursor;
-        let saved_note_len = ctx.default_note_length;
-        let saved_instrument = ctx.current_instrument.clone();
-        let saved_params = ctx.param_bindings.clone();
-        let saved_track_name = ctx.current_track_name.clone();
+    let cursor = ctx.cursor;
+    let note_length = ctx.default_note_length;
+    let instrument = ctx.current_instrument.clone();
+    let bindings = ctx.param_bindings.clone();
+    let track_name = ctx.current_track_name.replace(name.to_string());
+    let mut params_for_call = bindings.clone();
+    for (param, arg) in params.iter().zip(args) {
+        params_for_call.insert(param.clone(), evaluate_instrument_expr(ctx, arg)?);
+    }
+    ctx.param_bindings = params_for_call;
+    let gate = play_duration
+        .as_ref()
+        .map(|duration| duration_to_beats(duration, note_length));
+    let step = step
+        .as_ref()
+        .map(|duration| duration_to_beats(duration, note_length));
+    if let Some(gate) = gate {
+        valid_duration(gate)?;
+    }
+    if let Some(step) = step {
+        valid_duration(step)?;
+    }
 
-        // Set the current track name for event stamping.
-        ctx.current_track_name = Some(name.to_string());
+    let first_event = ctx.events.len();
+    let previous_extent = ctx.max_cursor;
+    ctx.track_stack.push(name.into());
+    compile_track_body(ctx, &body)?;
+    ctx.track_stack.pop();
 
-        // Resolve args → params: zip track def params with call args.
-        let mut new_bindings = ctx.param_bindings.clone();
-        for (param_name, arg_expr) in params.iter().zip(args.iter()) {
-            let config = evaluate_instrument_expr(ctx, arg_expr)?;
-            new_bindings.insert(param_name.clone(), config);
+    if let Some(gate) = gate {
+        let end = cursor + gate;
+        let bounded: Vec<_> = ctx
+            .events
+            .drain(first_event..)
+            .filter_map(|mut event| {
+                if event.time >= end {
+                    return None;
+                }
+                if let EventKind::Note { gate, .. } = &mut event.kind {
+                    *gate = gate.min(end - event.time);
+                }
+                Some(event)
+            })
+            .collect();
+        ctx.events.extend(bounded);
+        ctx.cursor = end;
+        ctx.max_cursor = previous_extent.max(end);
+    }
+    if let Some(velocity) = velocity {
+        if !(0.0..=127.0).contains(velocity) {
+            return Err("Track velocity must be in 0..127".into());
         }
-        ctx.param_bindings = new_bindings;
-
-        // Compile the track body inline (inherits parent state).
-        compile_track_body(ctx, &body)?;
-
-        // If play_duration is set, cap the track's extent.
-        if let Some(pd) = play_duration {
-            let max_dur = duration_to_beats(pd, ctx.default_note_length);
-            ctx.cursor = saved_cursor + max_dur;
-        }
-
-        // Record the furthest beat this track reached.
-        ctx.max_cursor = ctx.max_cursor.max(ctx.cursor);
-
-        // Async: restore cursor — track calls don't advance the caller's
-        // cursor. Consecutive track calls start at the same beat (parallel).
-        ctx.cursor = saved_cursor;
-
-        // Restore parent scope.
-        ctx.default_note_length = saved_note_len;
-        ctx.current_instrument = saved_instrument;
-        ctx.param_bindings = saved_params;
-        ctx.current_track_name = saved_track_name;
-
-        // Apply explicit step duration (if any).
-        // `melody() 8;` advances cursor by 8 beats *after* the async call.
-        if let Some(s) = step {
-            let step_beats = duration_to_beats(s, ctx.default_note_length);
-            ctx.cursor = saved_cursor + step_beats;
-        }
-    } else {
-        // Unknown track: emit as a TrackStart event.
-        let arg_strings: Vec<String> = args.iter().map(expr_to_string).collect();
-        ctx.emit(EventKind::TrackStart {
-            track_name: name.to_string(),
-            velocity: *_velocity,
-            play_duration: play_duration
-                .as_ref()
-                .map(|d| duration_to_beats(d, ctx.default_note_length)),
-            args: arg_strings,
-        });
-        if let Some(s) = step {
-            ctx.cursor += duration_to_beats(s, ctx.default_note_length);
+        for event in &mut ctx.events[first_event..] {
+            if let EventKind::Note {
+                velocity: note_velocity,
+                ..
+            } = &mut event.kind
+            {
+                *note_velocity *= velocity / 127.0;
+            }
         }
     }
+    ctx.max_cursor = ctx.max_cursor.max(ctx.cursor);
+    ctx.cursor = cursor + step.unwrap_or_default();
+    ctx.default_note_length = note_length;
+    ctx.current_instrument = instrument;
+    ctx.param_bindings = bindings;
+    ctx.current_track_name = track_name;
     Ok(())
+}
+
+fn loop_range(init: &str, condition: &str, update: &str) -> Result<std::ops::Range<usize>, String> {
+    let init: Vec<_> = init.split_whitespace().collect();
+    let condition: Vec<_> = condition.split_whitespace().collect();
+    let update: Vec<_> = update.split_whitespace().collect();
+    let ["let", counter, "=", start] = init.as_slice() else {
+        return Err(
+            "Finite loops need literal integer bounds, as in for (let i = 0; i < 3; i++)".into(),
+        );
+    };
+    let [condition_counter, "<", end] = condition.as_slice() else {
+        return Err("Finite loop conditions must use a strict upper bound".into());
+    };
+    if condition_counter != counter || update.as_slice() != [*counter, "++"] {
+        return Err("Finite loop counters must match and increment by one".into());
+    }
+    let start: usize = start.parse().map_err(|_| "Invalid finite loop start")?;
+    let end: usize = end.parse().map_err(|_| "Invalid finite loop bound")?;
+    if end.saturating_sub(start) > MAX_LOOP_ITERATIONS {
+        return Err("Finite loop exceeds the iteration budget".into());
+    }
+    Ok(start..end)
 }
 
 fn compile_track_body(ctx: &mut CompileCtx, body: &[TrackStatement]) -> Result<(), String> {
@@ -580,6 +606,7 @@ fn compile_track_body(ctx: &mut CompileCtx, body: &[TrackStatement]) -> Result<(
 }
 
 fn compile_track_statement(ctx: &mut CompileCtx, stmt: &TrackStatement) -> Result<(), String> {
+    ctx.step()?;
     match stmt {
         TrackStatement::NoteEvent {
             pitch,
@@ -592,6 +619,8 @@ fn compile_track_statement(ctx: &mut CompileCtx, stmt: &TrackStatement) -> Resul
             let vel = velocity.unwrap_or(100.0);
             let audible = ctx.resolve_duration(audible_duration);
             let step = ctx.resolve_duration(step_duration);
+            valid_duration(audible)?;
+            valid_duration(step)?;
 
             ctx.emit(EventKind::Note {
                 pitch: pitch.clone(),
@@ -600,12 +629,13 @@ fn compile_track_statement(ctx: &mut CompileCtx, stmt: &TrackStatement) -> Resul
                 instrument: ctx.current_instrument.clone(),
                 source_start: *span_start,
                 source_end: *span_end,
-            });
+            })?;
             ctx.cursor += step;
             Ok(())
         }
         TrackStatement::Chord {
             notes,
+            velocity,
             audible_duration,
             step_duration,
             span_start,
@@ -623,38 +653,40 @@ fn compile_track_statement(ctx: &mut CompileCtx, stmt: &TrackStatement) -> Resul
                     .or(chord_audible)
                     .unwrap_or(ctx.default_note_length);
 
+                valid_duration(note_dur)?;
                 ctx.emit(EventKind::Note {
                     pitch: note.pitch.clone(),
-                    velocity: 100.0,
+                    velocity: note.velocity.or(*velocity).unwrap_or(100.0),
                     gate: note_dur,
                     instrument: ctx.current_instrument.clone(),
                     source_start: *span_start,
                     source_end: *span_end,
-                });
+                })?;
             }
 
             let step = ctx.resolve_duration(step_duration);
+            valid_duration(step)?;
             ctx.cursor += step;
             Ok(())
         }
         TrackStatement::Rest { duration, .. } => {
-            ctx.cursor += duration_to_beats(duration, ctx.default_note_length);
+            let duration = duration_to_beats(duration, ctx.default_note_length);
+            valid_duration(duration)?;
+            ctx.cursor += duration;
             Ok(())
         }
-        TrackStatement::Assignment { target, value, .. } => {
-            compile_assignment(ctx, target, value)
-        }
+        TrackStatement::Assignment { target, value, .. } => compile_assignment(ctx, target, value),
         TrackStatement::ForLoop {
-            init: _,
-            condition: _,
-            update: _,
+            init,
+            condition,
+            update,
             body,
             ..
         } => {
-            // Phase 1: hardcoded unroll — extract loop count from condition.
-            // For now, just compile the body once as a placeholder.
-            // TODO: properly evaluate loop bounds.
-            compile_track_body(ctx, body)?;
+            for _ in loop_range(init, condition, update)? {
+                ctx.step()?;
+                compile_track_body(ctx, body)?;
+            }
             Ok(())
         }
         TrackStatement::TrackCall {
@@ -664,9 +696,7 @@ fn compile_track_statement(ctx: &mut CompileCtx, stmt: &TrackStatement) -> Resul
             args,
             step,
             ..
-        } => {
-            inline_track_call(ctx, name, velocity, play_duration, args, step)
-        }
+        } => inline_track_call(ctx, name, velocity, play_duration, args, step),
         TrackStatement::Comment(_) => Ok(()),
     }
 }
@@ -696,13 +726,16 @@ pub fn extract_preset_refs(event_list: &EventList) -> Vec<String> {
 /// Returns the accumulated instrument, BPM, tuning, beat position, etc.
 pub fn cursor_context(source: &str, cursor_byte_offset: usize) -> Result<CursorContext, String> {
     let program = crate::parse(source).map_err(|e| e.to_string())?;
-    let mut ctx = CompileCtx::new(false);
+    let mut ctx = CompileCtx::new();
     let mut bpm: f64 = 120.0;
     let mut tuning: f64 = 440.0;
 
     // First pass: collect track definitions.
     for stmt in &program.statements {
-        if let Statement::TrackDef { name, params, body, .. } = stmt {
+        if let Statement::TrackDef {
+            name, params, body, ..
+        } = stmt
+        {
             ctx.track_defs.push(TrackDef {
                 name: name.clone(),
                 params: params.clone(),
@@ -893,9 +926,7 @@ t();
             .events
             .iter()
             .filter_map(|e| match &e.kind {
-                EventKind::Note { pitch, gate, .. } => {
-                    Some((e.time, pitch.as_str(), *gate))
-                }
+                EventKind::Note { pitch, gate, .. } => Some((e.time, pitch.as_str(), *gate)),
                 _ => None,
             })
             .collect();
@@ -1340,11 +1371,15 @@ riff();
         .unwrap();
 
         let events = compile(&program).unwrap();
-        let note = events.events.iter().find(|e| matches!(&e.kind, EventKind::Note { .. })).unwrap();
+        let note = events
+            .events
+            .iter()
+            .find(|e| matches!(&e.kind, EventKind::Note { .. }))
+            .unwrap();
         if let EventKind::Note { instrument, .. } = &note.kind {
             assert_eq!(instrument.waveform, "square");
             assert_eq!(instrument.attack, Some(0.1));
-            assert_eq!(instrument.preset_ref, Some("Oscillator".to_string()));
+            assert_eq!(instrument.preset_ref, None);
         }
     }
 
@@ -1372,7 +1407,7 @@ riff();
 
     #[test]
     fn test_load_preset_no_args() {
-        // loadPreset() with no arguments — preset_ref should be None.
+        // A missing preset name must not silently become a default oscillator.
         let program = parse(
             r#"
 const p = loadPreset();
@@ -1385,11 +1420,11 @@ riff();
         )
         .unwrap();
 
-        let events = compile(&program).unwrap();
-        let note = events.events.iter().find(|e| matches!(&e.kind, EventKind::Note { .. })).unwrap();
-        if let EventKind::Note { instrument, .. } = &note.kind {
-            assert_eq!(instrument.preset_ref, None);
-        }
+        assert!(
+            compile(&program)
+                .unwrap_err()
+                .contains("quoted preset name")
+        );
     }
 
     #[test]

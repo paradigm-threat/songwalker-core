@@ -1,8 +1,10 @@
 pub mod ast;
 pub mod compiler;
+pub mod cues;
 pub mod dsp;
 pub mod error;
 pub mod lexer;
+pub mod package;
 pub mod parser;
 pub mod preset;
 pub mod token;
@@ -15,6 +17,29 @@ use wasm_bindgen::prelude::*;
 /// The crate version, read from Cargo.toml at compile time.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
+const MAX_BROWSER_RENDER_FRAMES: usize = 20_000_000;
+const MAX_BROWSER_PRESET_BYTES: usize = 64 * 1024 * 1024;
+
+fn validate_sample_rate(rate: u32) -> Result<(), JsValue> {
+    if (8_000..=96_000).contains(&rate) {
+        Ok(())
+    } else {
+        Err(JsValue::from_str(
+            "Songwalker sample rate must be between 8000 and 96000 Hz",
+        ))
+    }
+}
+
+fn browser_export_frames(cursor: &dsp::engine::RenderCursor) -> Result<(), JsValue> {
+    if cursor.remaining() <= MAX_BROWSER_RENDER_FRAMES {
+        Ok(())
+    } else {
+        Err(JsValue::from_str(
+            "Song exceeds the browser export buffer. Use the streaming player or CLI.",
+        ))
+    }
+}
+
 /// WASM-exposed: return the songwalker-core version string.
 #[wasm_bindgen]
 pub fn core_version() -> String {
@@ -23,7 +48,27 @@ pub fn core_version() -> String {
 
 /// Parse a `.sw` source string into a `Program` AST.
 pub fn parse(input: &str) -> Result<ast::Program, SongWalkerError> {
+    if input.len() > 256 * 1024 {
+        return Err(SongWalkerError::Limit("Songwalker source exceeds 256 KiB"));
+    }
     let tokens = Lexer::new(input).tokenize()?;
+    let mut depth = 0usize;
+    for token in &tokens {
+        match token.token {
+            token::Token::LBrace | token::Token::LBracket | token::Token::LParen => {
+                depth += 1;
+                if depth > 32 {
+                    return Err(SongWalkerError::Limit(
+                        "Songwalker syntax nesting exceeds 32 levels",
+                    ));
+                }
+            }
+            token::Token::RBrace | token::Token::RBracket | token::Token::RParen => {
+                depth = depth.saturating_sub(1);
+            }
+            _ => {}
+        }
+    }
     let mut parser = Parser::new(tokens);
     Ok(parser.parse_program()?)
 }
@@ -38,25 +83,15 @@ pub fn compile_song(source: &str) -> Result<JsValue, JsValue> {
     serde_wasm_bindgen::to_value(&event_list).map_err(|e| JsValue::from_str(&format!("{e}")))
 }
 
-/// WASM-exposed: compile and render `.sw` source to a WAV byte array.
+/// Render a finite buffered WAV export for callers that explicitly request it.
 #[wasm_bindgen]
 pub fn render_song_wav(source: &str, sample_rate: u32) -> Result<Vec<u8>, JsValue> {
-    let program = parse(source).map_err(|e| JsValue::from_str(&format!("{e}")))?;
-    let event_list =
-        compiler::compile(&program).map_err(|e| JsValue::from_str(&e))?;
-    Ok(dsp::renderer::render_wav(&event_list, sample_rate))
+    render_song_wav_with_presets(source, sample_rate, "[]")
 }
 
-/// WASM-exposed: compile and render `.sw` source to mono f32 samples.
-/// Returns the raw audio buffer for AudioWorklet playback.
 #[wasm_bindgen]
 pub fn render_song_samples(source: &str, sample_rate: u32) -> Result<Vec<f32>, JsValue> {
-    let program = parse(source).map_err(|e| JsValue::from_str(&format!("{e}")))?;
-    let event_list =
-        compiler::compile(&program).map_err(|e| JsValue::from_str(&e))?;
-    let engine = dsp::engine::AudioEngine::new(sample_rate as f64);
-    let samples_f64 = engine.render(&event_list);
-    Ok(samples_f64.iter().map(|&s| s as f32).collect())
+    render_song_samples_with_presets(source, sample_rate, "[]")
 }
 
 /// A loaded preset zone transferred from JS → WASM.
@@ -152,35 +187,36 @@ fn build_sampler_from_zones(zones: &[WasmLoadedZone], is_drum_kit: bool) -> dsp:
 fn build_composite_child(child: &WasmLoadedChild) -> dsp::composite::CompositeChild {
     match child {
         WasmLoadedChild::Sampler { zones, is_drum_kit } => {
-            dsp::composite::CompositeChild::Sampler(
-                build_sampler_from_zones(zones, *is_drum_kit)
-            )
+            dsp::composite::CompositeChild::Sampler(build_sampler_from_zones(zones, *is_drum_kit))
         }
-        WasmLoadedChild::Oscillator { waveform, mixer, attack, decay, sustain, release } => {
-            dsp::composite::CompositeChild::Oscillator(compiler::InstrumentConfig {
-                waveform: waveform.clone(),
-                mixer: *mixer,
-                attack: *attack,
-                decay: *decay,
-                sustain: *sustain,
-                release: *release,
-                ..Default::default()
-            })
-        }
+        WasmLoadedChild::Oscillator {
+            waveform,
+            mixer,
+            attack,
+            decay,
+            sustain,
+            release,
+        } => dsp::composite::CompositeChild::Oscillator(compiler::InstrumentConfig {
+            waveform: waveform.clone(),
+            mixer: *mixer,
+            attack: *attack,
+            decay: *decay,
+            sustain: *sustain,
+            release: *release,
+            ..Default::default()
+        }),
     }
 }
 
 /// Build a preset (sampler or composite) from the WASM-transferred data.
 fn build_preset(preset: &WasmLoadedPreset) -> dsp::engine::RegisteredPreset {
     // Check if this is a composite preset
-    let is_composite = preset.preset_type.as_deref() == Some("composite") 
-        || !preset.children.is_empty();
+    let is_composite =
+        preset.preset_type.as_deref() == Some("composite") || !preset.children.is_empty();
 
     if is_composite {
-        let children: Vec<dsp::composite::CompositeChild> = preset.children
-            .iter()
-            .map(build_composite_child)
-            .collect();
+        let children: Vec<dsp::composite::CompositeChild> =
+            preset.children.iter().map(build_composite_child).collect();
 
         let mode = match preset.mode.as_deref() {
             Some("split") => dsp::composite::CompositeMode::Split,
@@ -189,10 +225,12 @@ fn build_preset(preset: &WasmLoadedPreset) -> dsp::engine::RegisteredPreset {
         };
 
         let composite = match mode {
-            dsp::composite::CompositeMode::Layer => 
-                dsp::composite::CompositeInstrument::new_layer(children, preset.mix_levels.clone()),
-            dsp::composite::CompositeMode::Split => 
-                dsp::composite::CompositeInstrument::new_split(children, None),
+            dsp::composite::CompositeMode::Layer => {
+                dsp::composite::CompositeInstrument::new_layer(children, preset.mix_levels.clone())
+            }
+            dsp::composite::CompositeMode::Split => {
+                dsp::composite::CompositeInstrument::new_split(children, None)
+            }
             dsp::composite::CompositeMode::Chain => {
                 // Chain mode uses layer structure for now (effects not fully impl)
                 dsp::composite::CompositeInstrument::new_layer(children, None)
@@ -207,72 +245,138 @@ fn build_preset(preset: &WasmLoadedPreset) -> dsp::engine::RegisteredPreset {
     }
 }
 
-/// WASM-exposed: compile and render `.sw` source to mono f32 samples
-/// with loaded preset data for sampler-based instruments.
-///
-/// `presets_json` is a JSON array of `WasmLoadedPreset` objects, each
-/// containing the preset name and pre-decoded PCM zone data.
+fn registered_engine(
+    sample_rate: u32,
+    presets_json: &str,
+    required: &[String],
+) -> Result<dsp::engine::AudioEngine, JsValue> {
+    validate_sample_rate(sample_rate)?;
+    if presets_json.len() > MAX_BROWSER_PRESET_BYTES {
+        return Err(JsValue::from_str(
+            "Decoded preset data exceeds the browser memory budget",
+        ));
+    }
+    let presets: Vec<WasmLoadedPreset> = serde_json::from_str(presets_json)
+        .map_err(|err| JsValue::from_str(&format!("Invalid loaded preset data: {err}")))?;
+    if presets.len() > 128 {
+        return Err(JsValue::from_str("Too many browser presets"));
+    }
+    let mut engine = dsp::engine::AudioEngine::new(f64::from(sample_rate));
+    let mut loaded = std::collections::HashSet::new();
+    for preset in presets {
+        if !loaded.insert(preset.name.clone()) {
+            return Err(JsValue::from_str("Duplicate loaded preset"));
+        }
+        match build_preset(&preset) {
+            dsp::engine::RegisteredPreset::Sampler(sampler) => {
+                engine.register_preset(preset.name, sampler)
+            }
+            dsp::engine::RegisteredPreset::Composite(composite) => {
+                engine.register_composite(preset.name, composite)
+            }
+        }
+    }
+    if let Some(missing) = required.iter().find(|name| !loaded.contains(*name)) {
+        return Err(JsValue::from_str(&format!(
+            "Preset '{missing}' is not loaded"
+        )));
+    }
+    Ok(engine)
+}
+
+/// Sample-clock transport for the live player. Only bounded stereo blocks cross the WASM boundary.
+#[wasm_bindgen]
+pub struct SongStream {
+    cursor: dsp::engine::RenderCursor,
+    bpm: f64,
+    tuning_hz: f64,
+    frames: usize,
+}
+
+#[wasm_bindgen]
+impl SongStream {
+    #[wasm_bindgen(constructor)]
+    pub fn new(source: &str, sample_rate: u32, presets_json: &str) -> Result<SongStream, JsValue> {
+        let package =
+            package::SongPackage::compile(source).map_err(|err| JsValue::from_str(&err))?;
+        let engine = registered_engine(sample_rate, presets_json, package.required_presets())?;
+        let timing =
+            package::score_timing(package.score()).map_err(|err| JsValue::from_str(&err))?;
+        let cursor = engine.render_cursor(package.score());
+        let frames = cursor.remaining();
+        Ok(Self {
+            cursor,
+            bpm: timing.bpm,
+            tuning_hz: timing.tuning_hz,
+            frames,
+        })
+    }
+
+    #[wasm_bindgen(getter)]
+    pub fn bpm(&self) -> f64 {
+        self.bpm
+    }
+
+    #[wasm_bindgen(getter)]
+    pub fn tuning_hz(&self) -> f64 {
+        self.tuning_hz
+    }
+
+    #[wasm_bindgen(getter)]
+    pub fn frames(&self) -> usize {
+        self.frames
+    }
+
+    #[wasm_bindgen(getter)]
+    pub fn position(&self) -> usize {
+        self.cursor.position()
+    }
+
+    pub fn seek(&mut self, frame: usize) {
+        self.cursor.seek(frame);
+    }
+
+    pub fn next_stereo(&mut self, frames: usize) -> Vec<f32> {
+        let count = frames.min(4096).min(self.cursor.remaining());
+        let mut left = [0.0; 4096];
+        let mut right = [0.0; 4096];
+        self.cursor
+            .render_stereo_into(&mut left[..count], &mut right[..count]);
+        left[..count]
+            .iter()
+            .zip(&right[..count])
+            .flat_map(|(left, right)| [*left as f32, *right as f32])
+            .collect()
+    }
+}
+
 #[wasm_bindgen]
 pub fn render_song_samples_with_presets(
     source: &str,
     sample_rate: u32,
     presets_json: &str,
 ) -> Result<Vec<f32>, JsValue> {
-    let program = parse(source).map_err(|e| JsValue::from_str(&format!("{e}")))?;
-    let event_list =
-        compiler::compile(&program).map_err(|e| JsValue::from_str(&e))?;
-
-    let mut engine = dsp::engine::AudioEngine::new(sample_rate as f64);
-
-    // Deserialize and register presets (sampler or composite)
-    let presets: Vec<WasmLoadedPreset> = serde_json::from_str(presets_json)
-        .map_err(|e| JsValue::from_str(&format!("Failed to parse presets JSON: {e}")))?;
-    for preset in &presets {
-        let registered = build_preset(preset);
-        match registered {
-            dsp::engine::RegisteredPreset::Sampler(s) => 
-                engine.register_preset(preset.name.clone(), s),
-            dsp::engine::RegisteredPreset::Composite(c) => 
-                engine.register_composite(preset.name.clone(), c),
-        }
-    }
-
-    let samples_f64 = engine.render(&event_list);
-    Ok(samples_f64.iter().map(|&s| s as f32).collect())
+    let package = package::SongPackage::compile(source).map_err(|err| JsValue::from_str(&err))?;
+    let engine = registered_engine(sample_rate, presets_json, package.required_presets())?;
+    let mut cursor = engine.render_cursor(package.score());
+    browser_export_frames(&cursor)?;
+    let mut samples = vec![0.0; cursor.remaining()];
+    cursor.render_into(&mut samples);
+    Ok(samples.into_iter().map(|value| value as f32).collect())
 }
 
-/// WASM-exposed: compile and render `.sw` source to a WAV byte array
-/// with loaded preset data for sampler-based instruments.
 #[wasm_bindgen]
 pub fn render_song_wav_with_presets(
     source: &str,
     sample_rate: u32,
     presets_json: &str,
 ) -> Result<Vec<u8>, JsValue> {
-    let program = parse(source).map_err(|e| JsValue::from_str(&format!("{e}")))?;
-    let event_list =
-        compiler::compile(&program).map_err(|e| JsValue::from_str(&e))?;
-
-    let mut engine = dsp::engine::AudioEngine::new(sample_rate as f64);
-
-    // Deserialize and register presets (sampler or composite)
-    let presets: Vec<WasmLoadedPreset> = serde_json::from_str(presets_json)
-        .map_err(|e| JsValue::from_str(&format!("Failed to parse presets JSON: {e}")))?;
-    for preset in &presets {
-        let registered = build_preset(preset);
-        match registered {
-            dsp::engine::RegisteredPreset::Sampler(s) => 
-                engine.register_preset(preset.name.clone(), s),
-            dsp::engine::RegisteredPreset::Composite(c) => 
-                engine.register_composite(preset.name.clone(), c),
-        }
-    }
-
-    let pcm = engine.render_pcm_i16(&event_list);
+    let package = package::SongPackage::compile(source).map_err(|err| JsValue::from_str(&err))?;
+    let engine = registered_engine(sample_rate, presets_json, package.required_presets())?;
+    browser_export_frames(&engine.render_cursor(package.score()))?;
+    let pcm = engine.render_pcm_i16(package.score());
     Ok(dsp::renderer::encode_wav_public(&pcm, sample_rate, 2))
 }
-
-// ── Piano Keyboard: Single Note Rendering ───────────────────
 
 /// WASM-exposed: query the compilation state at a given cursor byte offset.
 ///
@@ -356,22 +460,8 @@ pub fn render_single_note(
         end_mode: compiler::EndMode::Release,
     };
 
-    let mut engine = dsp::engine::AudioEngine::new(sample_rate as f64);
-
-    // Register presets if provided.
-    if presets_json != "[]" && !presets_json.is_empty() {
-        let presets: Vec<WasmLoadedPreset> = serde_json::from_str(presets_json)
-            .map_err(|e| JsValue::from_str(&format!("Failed to parse presets JSON: {e}")))?;
-        for preset in &presets {
-            let registered = build_preset(preset);
-            match registered {
-                dsp::engine::RegisteredPreset::Sampler(s) =>
-                    engine.register_preset(preset.name.clone(), s),
-                dsp::engine::RegisteredPreset::Composite(c) =>
-                    engine.register_composite(preset.name.clone(), c),
-            }
-        }
-    }
+    package::validate_score(&event_list).map_err(|err| JsValue::from_str(&err))?;
+    let engine = registered_engine(sample_rate, presets_json, &[])?;
 
     let samples_f64 = engine.render(&event_list);
 
