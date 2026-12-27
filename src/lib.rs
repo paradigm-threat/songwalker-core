@@ -1,3 +1,4 @@
+pub mod archive;
 pub mod ast;
 pub mod compiler;
 pub mod cues;

@@ -191,3 +191,5 @@ MIT
 > *but when there is nothing left to take away."*
 >
 > — Antoine de Saint-Exupéry
+
+See the [Songwalker archive format](docs/song-archive.md) for `.swa` packaging, source includes, and asset resolution.
