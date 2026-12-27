@@ -118,6 +118,7 @@ impl SongDocument {
             cursor_beat: f64,
             origins: &'a [compiler::EditorOrigin],
             placements: &'a [compiler::EditorPlacement],
+            instruments: &'a [compiler::EditorInstrument],
             required_presets: &'a [String],
             libraries: &'a [libraries::SampleLibrary],
         }
@@ -127,6 +128,7 @@ impl SongDocument {
             cursor_beat: self.output.cursor_beat,
             origins: &self.output.origins,
             placements: &self.output.placements,
+            instruments: &self.output.instruments,
             required_presets: &self.presets,
             libraries: &self.output.libraries,
         }).map_err(|error| JsValue::from_str(&error.to_string()))
@@ -143,7 +145,7 @@ impl SongDocument {
     }
 
     pub fn stream(&self, sample_rate: u32, presets_json: &str) -> Result<SongStream, JsValue> {
-        SongStream::from_score(&self.output.score, &self.presets, sample_rate, presets_json)
+        SongStream::from_score(&self.output.score, &self.presets, sample_rate, presets_json, &self.output.origins)
     }
 }
 
@@ -399,13 +401,13 @@ impl SongStream {
     pub fn new(source: &str, sample_rate: u32, presets_json: &str) -> Result<SongStream, JsValue> {
         let package =
             package::SongPackage::compile(source).map_err(|err| JsValue::from_str(&err))?;
-        Self::from_score(package.score(), package.required_presets(), sample_rate, presets_json)
+        Self::from_score(package.score(), package.required_presets(), sample_rate, presets_json, &[])
     }
 
     /// Replay a compiled score without evaluating its source on the receiver.
     pub fn from_package(bytes: &[u8], sample_rate: u32, presets_json: &str) -> Result<SongStream, JsValue> {
         let package = package::SongPackage::from_bytes(bytes).map_err(|error| JsValue::from_str(&error))?;
-        Self::from_score(package.score(), package.required_presets(), sample_rate, presets_json)
+        Self::from_score(package.score(), package.required_presets(), sample_rate, presets_json, &[])
     }
 
     #[wasm_bindgen(getter)]
@@ -432,6 +434,34 @@ impl SongStream {
         self.cursor.seek(frame);
     }
 
+    pub fn seek_step(&mut self, frame: usize, budget: usize) -> bool {
+        self.cursor.seek_step(frame, budget.min(16_384))
+    }
+
+    pub fn remember_loop_start(&mut self) {
+        self.cursor.remember_loop_start();
+    }
+
+    pub fn set_monitor_mix(&mut self, audition: bool, placements: &[u32], muted: &[u32], backing: f64) {
+        self.cursor.set_monitor_mix(audition.then_some(placements), muted, backing);
+    }
+
+    /// Compile a revised schedule against the same prepared instrument assets.
+    pub fn edited_document(&self, document: &SongDocument) -> Result<SongStream, JsValue> {
+        if document.presets.iter().any(|name| !self.cursor.has_preset(name)) {
+            return Err(JsValue::from_str("Prepare the edited song's instruments before playback"));
+        }
+        let timing = package::score_timing(&document.output.score).map_err(|error| JsValue::from_str(&error))?;
+        let cursor = self.cursor.edited_score(&document.output.score, &document.output.origins);
+        let frames = cursor.remaining();
+        Ok(Self { cursor, bpm: timing.bpm, tuning_hz: timing.tuning_hz, frames })
+    }
+
+    /// Call between cursors prepared from the same instrument assets.
+    pub fn reuse_earlier_state(&mut self, previous: &SongStream, frame: usize) {
+        self.cursor.reuse_earlier_state(&previous.cursor, frame);
+    }
+
     pub fn next_stereo(&mut self, frames: usize) -> Vec<f32> {
         let count = frames.min(4096).min(self.cursor.remaining());
         let mut left = [0.0; 4096];
@@ -452,10 +482,11 @@ impl SongStream {
         required_presets: &[String],
         sample_rate: u32,
         presets_json: &str,
+        origins: &[compiler::EditorOrigin],
     ) -> Result<Self, JsValue> {
         let engine = registered_engine(sample_rate, presets_json, required_presets)?;
         let timing = package::score_timing(score).map_err(|err| JsValue::from_str(&err))?;
-        let cursor = engine.render_cursor(score);
+        let cursor = engine.render_routed_cursor(score, None, origins);
         let frames = cursor.remaining();
         Ok(Self { cursor, bpm: timing.bpm, tuning_hz: timing.tuning_hz, frames })
     }

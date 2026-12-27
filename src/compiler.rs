@@ -145,9 +145,22 @@ pub struct CursorContext {
 #[derive(Debug, Clone, Copy, Default, Serialize, PartialEq)]
 pub(crate) struct EditorOrigin {
     pub(crate) placement: Option<usize>,
+    pub(crate) instrument: Option<usize>,
     pub(crate) chord_member: Option<usize>,
     pub(crate) step: Option<f64>,
     pub(crate) generated: bool,
+}
+
+#[derive(Debug, Serialize)]
+pub(crate) struct EditorInstrument {
+    key: String,
+    name: String,
+}
+
+#[derive(Clone, Default)]
+struct ResolvedInstrument {
+    config: InstrumentConfig,
+    origin: Option<usize>,
 }
 
 #[derive(Debug, Serialize)]
@@ -172,6 +185,7 @@ pub(crate) struct EditorScore {
     pub cursor_beat: f64,
     pub origins: Vec<EditorOrigin>,
     pub placements: Vec<EditorPlacement>,
+    pub instruments: Vec<EditorInstrument>,
 }
 
 // ── Compiler ────────────────────────────────────────────────
@@ -183,7 +197,7 @@ struct CompileCtx {
     /// Song end mode.
     end_mode: EndMode,
     /// Current instrument configuration (default = Triangle).
-    current_instrument: InstrumentConfig,
+    current_instrument: ResolvedInstrument,
     /// Current cursor position in beats.
     cursor: f64,
     /// Maximum cursor position reached by any track (for total_beats).
@@ -200,12 +214,14 @@ struct CompileCtx {
     /// Track definitions available for lookup.
     track_defs: Vec<TrackDef>,
     /// Song-level const bindings: `const name = Oscillator({...})`.
-    consts: HashMap<String, InstrumentConfig>,
+    consts: HashMap<String, ResolvedInstrument>,
     numbers: HashMap<String, f64>,
     track_stack: Vec<String>,
     expansion_steps: usize,
     /// Active parameter bindings during track body compilation.
-    param_bindings: HashMap<String, InstrumentConfig>,
+    param_bindings: HashMap<String, ResolvedInstrument>,
+    instrument_ids: HashMap<String, usize>,
+    instruments: Vec<EditorInstrument>,
 }
 
 struct TrackDef {
@@ -219,7 +235,7 @@ impl CompileCtx {
         CompileCtx {
             default_note_length: 1.0, // default: 1 beat
             end_mode: EndMode::Tail,
-            current_instrument: InstrumentConfig::default(),
+            current_instrument: ResolvedInstrument::default(),
             cursor: 0.0,
             max_cursor: 0.0,
             current_track_name: None,
@@ -233,6 +249,8 @@ impl CompileCtx {
             track_stack: Vec::new(),
             expansion_steps: 0,
             param_bindings: HashMap::new(),
+            instrument_ids: HashMap::new(),
+            instruments: Vec::new(),
         }
     }
 
@@ -251,6 +269,7 @@ impl CompileCtx {
             },
             origin: EditorOrigin {
                 placement: self.active_placement,
+                instrument: self.current_instrument.origin,
                 generated: self.loop_depth > 0,
                 ..EditorOrigin::default()
             },
@@ -314,6 +333,10 @@ fn compile_internal(program: &Program, editor: bool) -> Result<EditorScore, Stri
     let libraries = crate::libraries::declarations(program)?;
     let mut ctx = CompileCtx::new();
     ctx.placements = editor.then(Vec::new);
+    if editor {
+        ctx.current_instrument.origin = Some(0);
+        ctx.instruments.push(EditorInstrument { key: "default".into(), name: "Default instrument".into() });
+    }
     let mut definitions = HashSet::new();
 
     // First pass: collect track definitions.
@@ -353,7 +376,7 @@ fn compile_internal(program: &Program, editor: bool) -> Result<EditorScore, Stri
         end_mode: ctx.end_mode,
     };
     crate::package::validate_score(&score)?;
-    Ok(EditorScore { score, libraries, cursor_beat: ctx.cursor, origins, placements: ctx.placements.unwrap_or_default() })
+    Ok(EditorScore { score, libraries, cursor_beat: ctx.cursor, origins, placements: ctx.placements.unwrap_or_default(), instruments: ctx.instruments })
 }
 
 /// Compatibility entry point for the editor. Editor and playback validate identically.
@@ -389,17 +412,17 @@ fn compile_statement(ctx: &mut CompileCtx, stmt: &Statement) -> Result<(), Strin
                 ctx.numbers.insert(name.clone(), number);
                 return Ok(());
             }
-            let config = evaluate_instrument_expr(ctx, value)?;
+            let instrument = bind_instrument(ctx, value, || (format!("const:{name}"), Some(name.clone())))?;
             // Emit a PresetRef event if this references an external preset.
-            if let Some(ref preset_name) = config.preset_ref {
+            if let Some(ref preset_name) = instrument.config.preset_ref {
                 ctx.emit(EventKind::PresetRef {
                     name: preset_name.clone(),
                 })?;
             }
-            ctx.consts.insert(name.clone(), config);
+            ctx.consts.insert(name.clone(), instrument);
             Ok(())
         }
-        Statement::Assignment { target, value, .. } => compile_assignment(ctx, target, value),
+        Statement::Assignment { target, value, span_start, .. } => compile_assignment(ctx, target, value, *span_start),
         Statement::Comment(_) => Ok(()),
     }
 }
@@ -449,6 +472,28 @@ fn oscillator(ctx: &CompileCtx, argument: Option<&Expr>) -> Result<InstrumentCon
     Ok(config)
 }
 
+fn bind_instrument(
+    ctx: &mut CompileCtx,
+    expr: &Expr,
+    identification: impl FnOnce() -> (String, Option<String>),
+) -> Result<ResolvedInstrument, String> {
+    if let Expr::Identifier(name) = expr {
+        return ctx.param_bindings.get(name).or_else(|| ctx.consts.get(name))
+            .cloned().ok_or_else(|| format!("Unknown instrument '{name}'"));
+    }
+    let config = evaluate_instrument_expr(ctx, expr)?;
+    let origin = ctx.placements.is_some().then(|| {
+        let (key, name) = identification();
+        *ctx.instrument_ids.entry(key.clone()).or_insert_with(|| {
+            let id = ctx.instruments.len();
+            let name = name.or_else(|| config.preset_ref.clone()).unwrap_or_else(|| config.waveform.clone());
+            ctx.instruments.push(EditorInstrument { key, name });
+            id
+        })
+    });
+    Ok(ResolvedInstrument { config, origin })
+}
+
 fn evaluate_instrument_expr(ctx: &CompileCtx, expr: &Expr) -> Result<InstrumentConfig, String> {
     match expr {
         Expr::FunctionCall { function, args } if function == "Oscillator" && args.len() <= 1 => {
@@ -469,12 +514,6 @@ fn evaluate_instrument_expr(ctx: &CompileCtx, expr: &Expr) -> Result<InstrumentC
                 ..Default::default()
             })
         }
-        Expr::Identifier(name) => ctx
-            .param_bindings
-            .get(name)
-            .or_else(|| ctx.consts.get(name))
-            .cloned()
-            .ok_or_else(|| format!("Unknown instrument '{name}'")),
         Expr::StringLit(waveform) => {
             let config = InstrumentConfig {
                 waveform: waveform.clone(),
@@ -491,7 +530,7 @@ fn evaluate_instrument_expr(ctx: &CompileCtx, expr: &Expr) -> Result<InstrumentC
 }
 
 /// Handle an assignment statement (works for both top-level and track body).
-fn compile_assignment(ctx: &mut CompileCtx, target: &str, value: &Expr) -> Result<(), String> {
+fn compile_assignment(ctx: &mut CompileCtx, target: &str, value: &Expr, start: usize) -> Result<(), String> {
     match target {
         "track.beatsPerMinute" | "track.tuningPitch" | "track.a4Frequency"
         | "song.roomMix" | "song.delayMix" | "song.chorusMix" | "song.compressorThreshold" => {
@@ -525,7 +564,7 @@ fn compile_assignment(ctx: &mut CompileCtx, target: &str, value: &Expr) -> Resul
             };
         }
         "track.instrument" => {
-            ctx.current_instrument = evaluate_instrument_expr(ctx, value)?;
+            ctx.current_instrument = bind_instrument(ctx, value, || (format!("assignment:{start}"), None))?;
             ctx.emit(EventKind::SetProperty {
                 target: target.into(),
                 value: expr_to_string(value),
@@ -581,8 +620,9 @@ fn inline_track_call(
     let bindings = ctx.param_bindings.clone();
     let track_name = ctx.current_track_name.replace(name.to_string());
     let mut params_for_call = bindings.clone();
-    for (param, arg) in params.iter().zip(args) {
-        params_for_call.insert(param.clone(), evaluate_instrument_expr(ctx, arg)?);
+    for (index, (param, arg)) in params.iter().zip(args).enumerate() {
+        let instrument = bind_instrument(ctx, arg, || (format!("argument:{}:{index}", source[0]), None))?;
+        params_for_call.insert(param.clone(), instrument);
     }
     ctx.param_bindings = params_for_call;
     let gate = play_duration
@@ -653,7 +693,7 @@ fn inline_track_call(
         }
     }
     if let (Some(placements), Some(id)) = (&mut ctx.placements, placement) {
-        let end = ctx.events[first_event..].iter().fold(ctx.cursor, |end, located| {
+        let mut end = ctx.events[first_event..].iter().fold(ctx.cursor, |end, located| {
             let event = &located.event;
             let gate = match &event.kind {
                 EventKind::Note { gate, .. } => *gate,
@@ -661,6 +701,13 @@ fn inline_track_call(
             };
             end.max(event.time + gate)
         });
+        for child in &mut placements[id + 1..] {
+            if let Some(gate) = gate {
+                child.end_beat = child.end_beat.min(cursor + gate).max(child.beat);
+            } else {
+                end = end.max(child.end_beat);
+            }
+        }
         placements[id].end_beat = end;
     }
     ctx.active_placement = parent;
@@ -724,7 +771,7 @@ fn compile_track_statement(ctx: &mut CompileCtx, stmt: &TrackStatement) -> Resul
                 pitch: pitch.clone(),
                 velocity: vel,
                 gate: audible,
-                instrument: ctx.current_instrument.clone(),
+                instrument: ctx.current_instrument.config.clone(),
                 source_start: *span_start,
                 source_end: *span_end,
             })?;
@@ -759,7 +806,7 @@ fn compile_track_statement(ctx: &mut CompileCtx, stmt: &TrackStatement) -> Resul
                     pitch: note.pitch.clone(),
                     velocity: note.velocity.or(*velocity).unwrap_or(100.0),
                     gate: note_dur,
-                    instrument: ctx.current_instrument.clone(),
+                    instrument: ctx.current_instrument.config.clone(),
                     source_start: *span_start,
                     source_end: *span_end,
                 })?;
@@ -777,7 +824,7 @@ fn compile_track_statement(ctx: &mut CompileCtx, stmt: &TrackStatement) -> Resul
             ctx.cursor += duration;
             Ok(())
         }
-        TrackStatement::Assignment { target, value, .. } => compile_assignment(ctx, target, value),
+        TrackStatement::Assignment { target, value, span_start, .. } => compile_assignment(ctx, target, value, *span_start),
         TrackStatement::ForLoop {
             init,
             condition,
@@ -916,7 +963,7 @@ fn extract_bpm_tuning(events: &[LocatedEvent], bpm: &mut f64, tuning: &mut f64) 
 /// Build a CursorContext from the current compile state.
 fn build_cursor_context(ctx: &CompileCtx, bpm: f64, tuning: f64) -> CursorContext {
     CursorContext {
-        instrument: ctx.current_instrument.clone(),
+        instrument: ctx.current_instrument.config.clone(),
         track_name: ctx.current_track_name.clone(),
         note_length: ctx.default_note_length,
         bpm,

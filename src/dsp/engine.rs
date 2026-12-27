@@ -4,10 +4,10 @@
 //! and produces interleaved stereo f32 output. Supports oscillator synthesis,
 //! sample-based playback, and composite instruments via the preset registry.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
-use crate::compiler::{EndMode, EventKind, EventList, InstrumentConfig};
+use crate::compiler::{EditorOrigin, EndMode, EventKind, EventList, InstrumentConfig};
 
 use super::chorus::Chorus;
 use super::composite::{CompositeInstrument, CompositeVoice};
@@ -167,6 +167,7 @@ fn note_to_midi_from_freq(freq: f64, tuning_pitch: f64) -> u8 {
 }
 
 /// Scheduled voice event for the engine.
+#[derive(PartialEq)]
 struct ScheduledNote {
     /// Sample offset when the note starts.
     start_sample: usize,
@@ -176,6 +177,59 @@ struct ScheduledNote {
     velocity: f64,
     /// Instrument configuration for this note.
     instrument: InstrumentConfig,
+    route: VoiceRoute,
+}
+
+#[derive(Clone, Copy, Default, PartialEq)]
+struct VoiceRoute {
+    placement: Option<usize>,
+    instrument: Option<usize>,
+}
+
+#[derive(Clone, PartialEq)]
+struct MonitorMix {
+    audition: Option<HashSet<usize>>,
+    muted: HashSet<usize>,
+    backing: f64,
+}
+
+impl Default for MonitorMix {
+    fn default() -> Self {
+        Self { audition: None, muted: HashSet::new(), backing: 0.0 }
+    }
+}
+
+impl MonitorMix {
+    fn gain(&self, route: VoiceRoute) -> f64 {
+        if route.instrument.is_some_and(|id| self.muted.contains(&id)) {
+            0.0
+        } else if self.audition.as_ref().is_some_and(|selected| {
+            !route.placement.is_some_and(|id| selected.contains(&id))
+        }) {
+            self.backing
+        } else {
+            1.0
+        }
+    }
+}
+
+#[derive(Clone)]
+struct RoutedVoice {
+    voice: ActiveVoice,
+    route: VoiceRoute,
+    gain: f64,
+    target: f64,
+    ramp_frames: usize,
+}
+
+impl RoutedVoice {
+    fn next_sample(&mut self) -> f64 {
+        if self.ramp_frames > 0 {
+            self.gain += (self.target - self.gain) / self.ramp_frames as f64;
+            self.ramp_frames -= 1;
+        }
+        self.voice.next_sample() * self.gain
+    }
 }
 
 /// Configuration for master effects applied to the final mix.
@@ -365,17 +419,21 @@ pub struct RenderCursor {
     total_samples: usize,
     position: usize,
     next_note: usize,
-    voices: Vec<ActiveVoice>,
+    voices: Vec<RoutedVoice>,
+    monitor_mix: MonitorMix,
     mixer: Mixer,
     effects: Option<StreamEffects>,
+    effect_settings: Vec<(String, String)>,
     checkpoints: VecDeque<RenderCheckpoint>,
+    loop_checkpoint: Option<RenderCheckpoint>,
     checkpoint_interval: usize,
 }
 
+#[derive(Clone)]
 struct RenderCheckpoint {
     position: usize,
     next_note: usize,
-    voices: Vec<ActiveVoice>,
+    voices: Vec<RoutedVoice>,
     effects: Option<StreamEffects>,
 }
 
@@ -405,14 +463,18 @@ impl RenderCursor {
         let target = self.position + output.len().min(self.remaining());
         let start = self.position;
         while self.position < target {
-            self.voices.retain(|voice| !voice.is_finished());
+            self.voices.retain(|voice| !voice.voice.is_finished());
             while let Some(note) = self.scheduled.get(self.next_note) {
                 if note.start_sample > self.position {
                     break;
                 }
                 if self.voices.len() < self.engine.max_voices {
-                    self.voices
-                        .push(self.engine.start_voice(note, self.tuning_pitch));
+                    let gain = self.monitor_mix.gain(note.route);
+                    self.voices.push(RoutedVoice {
+                        voice: self.engine.start_voice(note, self.tuning_pitch),
+                        route: note.route,
+                        gain, target: gain, ramp_frames: 0,
+                    });
                 }
                 self.next_note += 1;
             }
@@ -427,9 +489,9 @@ impl RenderCursor {
                 end = end.min(note.start_sample);
             }
             for voice in &mut self.voices {
-                let release = voice.release_sample();
+                let release = voice.voice.release_sample();
                 if release == self.position {
-                    voice.note_off();
+                    voice.voice.note_off();
                 } else if release > self.position {
                     end = end.min(release);
                 }
@@ -475,21 +537,89 @@ impl RenderCursor {
         if self.checkpoints.len() == Self::MAX_CHECKPOINTS {
             self.checkpoints.pop_front();
         }
-        self.checkpoints.push_back(RenderCheckpoint {
+        self.checkpoints.push_back(self.checkpoint());
+    }
+
+    fn checkpoint(&self) -> RenderCheckpoint {
+        RenderCheckpoint {
             position: self.position,
             next_note: self.next_note,
             voices: self.voices.clone(),
             effects: self.effects.clone(),
-        });
+        }
+    }
+
+    pub fn remember_loop_start(&mut self) {
+        if self.loop_checkpoint.as_ref().is_none_or(|saved| saved.position != self.position) {
+            self.loop_checkpoint = Some(self.checkpoint());
+        }
+    }
+
+    pub(crate) fn edited_score(&self, score: &EventList, origins: &[EditorOrigin]) -> RenderCursor {
+        self.engine.render_routed_cursor(score, None, origins)
+    }
+
+    pub(crate) fn has_preset(&self, name: &str) -> bool {
+        self.engine.preset_registry.contains_key(name)
+    }
+
+    pub(crate) fn reuse_earlier_state(&mut self, previous: &Self, target: usize) {
+        if self.monitor_mix != previous.monitor_mix || self.tuning_pitch != previous.tuning_pitch
+            || self.effect_settings != previous.effect_settings
+        {
+            return;
+        }
+        let same = self.scheduled.iter().zip(&previous.scheduled)
+            .take_while(|(left, right)| left == right).count();
+        let bound = self.scheduled.get(same).into_iter().chain(previous.scheduled.get(same))
+            .fold(target.min(self.total_samples), |bound, note| bound.min(note.start_sample));
+        self.loop_checkpoint = previous.loop_checkpoint.as_ref()
+            .filter(|saved| saved.position <= bound).cloned();
+        if previous.position <= bound {
+            self.restore(&previous.checkpoint());
+        } else if let Some(saved) = previous.checkpoints.iter().chain(previous.loop_checkpoint.iter())
+            .filter(|saved| saved.position <= bound).max_by_key(|saved| saved.position)
+        {
+            self.restore(saved);
+        }
+    }
+
+    fn restore(&mut self, saved: &RenderCheckpoint) {
+        self.position = saved.position;
+        self.next_note = saved.next_note;
+        self.voices.clone_from(&saved.voices);
+        self.effects.clone_from(&saved.effects);
+    }
+
+    pub(crate) fn set_monitor_mix(&mut self, audition: Option<&[u32]>, muted: &[u32], backing: f64) {
+        let mix = MonitorMix {
+            audition: audition.map(|ids| ids.iter().map(|id| *id as usize).collect()),
+            muted: muted.iter().map(|id| *id as usize).collect(),
+            backing: if backing.is_finite() { backing.clamp(0.0, 1.0) } else { 0.0 },
+        };
+        if self.monitor_mix == mix { return; }
+        self.monitor_mix = mix;
+        self.checkpoints.clear();
+        self.loop_checkpoint = None;
+        for voice in &mut self.voices {
+            voice.target = self.monitor_mix.gain(voice.route);
+            voice.ramp_frames = (self.engine.sample_rate * 0.005).ceil() as usize;
+        }
     }
 
     /// Seek from the nearest retained voice and effect state, or replay from zero.
     /// First-time long seeks should run outside the audio callback.
     pub fn seek(&mut self, position: usize) {
+        while !self.seek_step(position, 16_384) {}
+    }
+
+    /// Prepare at most one work block of a long seek.
+    pub fn seek_step(&mut self, position: usize, frames: usize) -> bool {
         let position = position.min(self.total_samples);
         let checkpoint = self
             .checkpoints
             .iter()
+            .chain(self.loop_checkpoint.iter())
             .filter(|saved| saved.position <= position)
             .max_by_key(|saved| saved.position);
         if let Some(saved) =
@@ -509,10 +639,12 @@ impl RenderCursor {
         }
 
         let mut scratch = [0.0; Self::BLOCK_SIZE];
-        while self.position < position {
-            let count = (position - self.position).min(scratch.len());
+        let target = position.min(self.position.saturating_add(frames.max(1)));
+        while self.position < target {
+            let count = (target - self.position).min(scratch.len());
             self.render_into(&mut scratch[..count]);
         }
+        self.position == position
     }
 }
 
@@ -568,6 +700,15 @@ impl AudioEngine {
         event_list: &EventList,
         room: Option<ReverbConfig>,
     ) -> RenderCursor {
+        self.render_routed_cursor(event_list, room, &[])
+    }
+
+    pub(crate) fn render_routed_cursor(
+        &self,
+        event_list: &EventList,
+        room: Option<ReverbConfig>,
+        origins: &[EditorOrigin],
+    ) -> RenderCursor {
         // Compiled and loaded packages already validate the common clock.
         let timing =
             crate::package::score_timing_with_defaults(event_list, self.bpm, self.tuning_pitch)
@@ -585,7 +726,7 @@ impl AudioEngine {
 
         // Collect note events with their sample timings
         let mut scheduled: Vec<ScheduledNote> = Vec::new();
-        for evt in &event_list.events {
+        for (index, evt) in event_list.events.iter().enumerate() {
             if let EventKind::Note {
                 pitch,
                 velocity,
@@ -607,6 +748,10 @@ impl AudioEngine {
                         frequency: freq,
                         velocity: *velocity / 127.0,
                         instrument: instrument.clone(),
+                        route: origins.get(index).map_or_else(VoiceRoute::default, |origin| VoiceRoute {
+                            placement: origin.placement,
+                            instrument: origin.instrument,
+                        }),
                     });
                 }
             }
@@ -617,6 +762,10 @@ impl AudioEngine {
 
         // Compute total output length based on EndMode
         let effects = StreamEffects::for_score(event_list, self.sample_rate, room);
+        let effect_settings = event_list.events.iter().filter_map(|event| {
+            let EventKind::SetProperty { target, value } = &event.kind else { return None; };
+            target.starts_with("song.").then(|| (target.clone(), value.clone()))
+        }).collect();
         let tail_seconds = if effects.as_ref().is_some_and(StreamEffects::has_tail) { 1.5 } else { 0.5 };
         let effects_tail_samples = (tail_seconds * self.sample_rate) as usize;
 
@@ -664,9 +813,12 @@ impl AudioEngine {
             position: 0,
             next_note: 0,
             voices: Vec::with_capacity(self.max_voices),
+            monitor_mix: MonitorMix::default(),
             mixer: Mixer::new(),
             effects,
+            effect_settings,
             checkpoints: VecDeque::new(),
+            loop_checkpoint: None,
             checkpoint_interval: ((self.sample_rate * 15.0) as usize).max(1),
         }
     }
