@@ -1,6 +1,7 @@
 use std::sync::Arc;
 
 use base64::Engine as _;
+use sha2::{Digest, Sha256};
 use crate::preset::{
     AudioCodec, AudioReference, LibraryIndex, PresetDescriptor, SampleZone,
     LoadedZone, PresetInstance,
@@ -229,6 +230,47 @@ impl PresetLoader {
         Ok(loaded)
     }
 
+    async fn fetch_verified_sample(
+        &self, origins: &[String], bytes: usize, sha256: &str, codec: &AudioCodec,
+    ) -> Result<Vec<f32>, String> {
+        if !(1..=32 * 1024 * 1024).contains(&bytes)
+            || sha256.len() != 64 || !sha256.bytes().all(|byte| byte.is_ascii_hexdigit())
+            || !(1..=2).contains(&origins.len())
+        {
+            return Err("Invalid verified sample descriptor".into());
+        }
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(std::time::Duration::from_secs(30))
+            .build().map_err(|e| e.to_string())?;
+        for origin in origins {
+            let Ok(url) = reqwest::Url::parse(origin) else { continue };
+            if url.scheme() != "https" || !url.username().is_empty() || url.password().is_some() {
+                continue;
+            }
+            let Ok(mut response) = client.get(url).send().await else { continue };
+            if !response.status().is_success()
+                || response.content_length().is_some_and(|size| size > bytes as u64)
+            {
+                continue;
+            }
+            let mut data = Vec::new();
+            let valid = loop {
+                match response.chunk().await {
+                    Ok(Some(chunk)) if chunk.len() <= bytes - data.len() => data.extend_from_slice(&chunk),
+                    Ok(None) => break data.len() == bytes,
+                    _ => break false,
+                }
+            };
+            if valid && format!("{:x}", Sha256::digest(&data)).eq_ignore_ascii_case(sha256) {
+                if let Ok(samples) = decode_audio(&data, codec) {
+                    return Ok(samples);
+                }
+            }
+        }
+        Err("No verified sample origin returned playable audio".into())
+    }
+
     /// Load a single sample (from cache or network), decode to f32 PCM.
     async fn load_sample(
         &self,
@@ -247,6 +289,11 @@ impl PresetLoader {
 
         // Fetch and decode
         let raw_bytes = match audio_ref {
+            AudioReference::VerifiedSample { origins, bytes, sha256, codec } => {
+                let samples = self.fetch_verified_sample(origins, *bytes, sha256, codec).await?;
+                let _ = self.cache.write_sample(library, preset_path, &cache_key, &samples);
+                return Ok(samples);
+            }
             AudioReference::External { url, .. } => {
                 let full_url = if url.starts_with("http") {
                     url.clone()
@@ -337,6 +384,8 @@ fn extract_zones(node: &crate::preset::types::PresetNode) -> Vec<SampleZone> {
 fn audio_ref_cache_key(audio_ref: &AudioReference) -> String {
     match audio_ref {
         AudioReference::External { url, .. } => url.clone(),
+        AudioReference::VerifiedSample { bytes, sha256, codec, .. } =>
+            format!("verified:{codec:?}:{bytes}:{}", sha256.to_ascii_lowercase()),
         AudioReference::ContentAddressed { hash, .. } => hash.clone(),
         AudioReference::InlineFile { data, .. } => {
             // Hash the base64 data as cache key
@@ -349,7 +398,7 @@ fn audio_ref_cache_key(audio_ref: &AudioReference) -> String {
 /// Get the codec of an audio reference.
 fn audio_ref_codec(audio_ref: &AudioReference) -> AudioCodec {
     match audio_ref {
-        AudioReference::External { codec, .. } => codec.clone(),
+        AudioReference::External { codec, .. } | AudioReference::VerifiedSample { codec, .. } => codec.clone(),
         AudioReference::InlineFile { codec, .. } => codec.clone(),
         AudioReference::ContentAddressed { codec, .. } => codec.clone(),
         AudioReference::InlinePcm { .. } => AudioCodec::Wav,
