@@ -7,6 +7,7 @@ mod editor_move;
 pub mod error;
 pub mod lexer;
 pub mod libraries;
+pub mod migration;
 pub mod package;
 pub mod parser;
 pub mod preset;
@@ -51,6 +52,10 @@ pub fn core_version() -> String {
 
 /// Parse a `.sw` source string into a `Program` AST.
 pub fn parse(input: &str) -> Result<ast::Program, SongWalkerError> {
+    parse_dialect(input, true)
+}
+
+pub(crate) fn parse_dialect(input: &str, legacy_rests: bool) -> Result<ast::Program, SongWalkerError> {
     if input.len() > 256 * 1024 {
         return Err(SongWalkerError::Limit("Songwalker source exceeds 256 KiB"));
     }
@@ -72,7 +77,7 @@ pub fn parse(input: &str) -> Result<ast::Program, SongWalkerError> {
             _ => {}
         }
     }
-    let mut parser = Parser::new(tokens);
+    let mut parser = Parser::new(tokens).with_legacy_rests(legacy_rests);
     Ok(parser.parse_program()?)
 }
 

@@ -5,11 +5,17 @@ use crate::token::{Spanned, Token, token_to_string};
 pub struct Parser {
     tokens: Vec<Spanned>,
     pos: usize,
+    legacy_rests: bool,
 }
 
 impl Parser {
     pub fn new(tokens: Vec<Spanned>) -> Self {
-        Parser { tokens, pos: 0 }
+        Parser { tokens, pos: 0, legacy_rests: false }
+    }
+
+    pub(crate) fn with_legacy_rests(mut self, enabled: bool) -> Self {
+        self.legacy_rests = enabled;
+        self
     }
 
     // ── Helpers ──────────────────────────────────────────────
@@ -314,7 +320,10 @@ impl Parser {
         let start_span = self.span().start;
         let name = self.expect_ident()?;
 
-        if name == "rest" {
+        if self.legacy_rests && name == "rest"
+            && !self.check(&Token::LParen) && !self.check(&Token::Eq)
+            && !(self.check(&Token::Dot) && matches!(self.peek_at(1), Token::Ident(_)))
+        {
             let duration = self.try_parse_duration()?.unwrap_or(DurationExpr::Dots(1));
             let end_span = self.tokens[self.pos.saturating_sub(1)].span.end;
             return Ok(TrackStatement::Rest { duration, span_start: start_span, span_end: end_span });
