@@ -340,9 +340,9 @@ impl Parser {
         }
 
         // Check for assignment: `name.prop = value` or `name = value`
-        // Distinguish `name.prop` (property access) from `name .` (dot shorthand):
-        // If Dot is followed by an Ident, it's property access.
-        if self.check(&Token::Dot) && matches!(self.peek_at(1), Token::Ident(_)) {
+        // A dot before another note can be a step duration. Require an assignment
+        // operator before interpreting the dotted name as a property.
+        if self.check(&Token::Dot) && self.assignment_follows() {
             let target = self.parse_dotted_ident_rest(name)?;
             self.expect(&Token::Eq)?;
             let value = self.parse_expr()?;
@@ -953,6 +953,23 @@ track t() {
             }
             other => panic!("Expected TrackDef, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn test_note_step_dot_and_standalone_dot_are_distinct() {
+        let program = parse("track t() { C4 . D4\n. }").unwrap();
+        let Statement::TrackDef { body, .. } = &program.statements[0] else {
+            panic!("Expected track definition");
+        };
+        assert!(matches!(&body[0], TrackStatement::NoteEvent {
+            pitch, step_duration: Some(DurationExpr::Dots(1)), ..
+        } if pitch == "C4"));
+        assert!(matches!(&body[1], TrackStatement::NoteEvent {
+            pitch, step_duration: None, ..
+        } if pitch == "D4"));
+        assert!(matches!(&body[2], TrackStatement::Rest {
+            duration: DurationExpr::Dots(1), ..
+        }));
     }
 
     #[test]
