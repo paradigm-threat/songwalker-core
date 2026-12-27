@@ -282,6 +282,16 @@ impl PresetLoader {
     ) -> Result<Vec<f32>, String> {
         let cache_key = audio_ref_cache_key(audio_ref);
 
+        if let AudioReference::VerifiedSample { origins, bytes, sha256, codec } = audio_ref {
+            let cache = self.cache.verified_samples();
+            if let Some(cached) = cache.read_sample("audio", "verified", &cache_key) {
+                return Ok(cached);
+            }
+            let samples = self.fetch_verified_sample(origins, *bytes, sha256, codec).await?;
+            let _ = cache.write_sample("audio", "verified", &cache_key, &samples);
+            return Ok(samples);
+        }
+
         // Check disk cache
         if let Some(cached) = self.cache.read_sample(library, preset_path, &cache_key) {
             return Ok(cached);
@@ -289,11 +299,7 @@ impl PresetLoader {
 
         // Fetch and decode
         let raw_bytes = match audio_ref {
-            AudioReference::VerifiedSample { origins, bytes, sha256, codec } => {
-                let samples = self.fetch_verified_sample(origins, *bytes, sha256, codec).await?;
-                let _ = self.cache.write_sample(library, preset_path, &cache_key, &samples);
-                return Ok(samples);
-            }
+            AudioReference::VerifiedSample { .. } => unreachable!("verified samples handled above"),
             AudioReference::External { url, .. } => {
                 let full_url = if url.starts_with("http") {
                     url.clone()
