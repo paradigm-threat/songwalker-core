@@ -142,6 +142,37 @@ pub struct CursorContext {
     pub cursor_beat: f64,
 }
 
+#[derive(Debug, Clone, Copy, Default, Serialize, PartialEq)]
+pub(crate) struct EditorOrigin {
+    placement: Option<usize>,
+    chord_member: Option<usize>,
+    step: Option<f64>,
+    generated: bool,
+}
+
+#[derive(Debug, Serialize)]
+pub(crate) struct EditorPlacement {
+    track: String,
+    source_start: usize,
+    source_end: usize,
+    beat: f64,
+    end_beat: f64,
+    parent: Option<usize>,
+    generated: bool,
+}
+
+struct LocatedEvent {
+    event: Event,
+    origin: EditorOrigin,
+}
+
+pub(crate) struct EditorScore {
+    pub score: EventList,
+    pub cursor_beat: f64,
+    pub origins: Vec<EditorOrigin>,
+    pub placements: Vec<EditorPlacement>,
+}
+
 // ── Compiler ────────────────────────────────────────────────
 
 /// Compile context: tracks state during compilation.
@@ -161,7 +192,10 @@ struct CompileCtx {
     /// Name of the track currently being compiled (None = top-level).
     current_track_name: Option<String>,
     /// Collected events.
-    events: Vec<Event>,
+    events: Vec<LocatedEvent>,
+    placements: Option<Vec<EditorPlacement>>,
+    active_placement: Option<usize>,
+    loop_depth: usize,
     /// Track definitions available for lookup.
     track_defs: Vec<TrackDef>,
     /// Song-level const bindings: `const name = Oscillator({...})`.
@@ -189,6 +223,9 @@ impl CompileCtx {
             max_cursor: 0.0,
             current_track_name: None,
             events: Vec::new(),
+            placements: None,
+            active_placement: None,
+            loop_depth: 0,
             track_defs: Vec::new(),
             consts: HashMap::new(),
             numbers: HashMap::new(),
@@ -205,10 +242,17 @@ impl CompileCtx {
         if !self.cursor.is_finite() || self.cursor < 0.0 {
             return Err("Invalid beat position".into());
         }
-        self.events.push(Event {
-            time: self.cursor,
-            kind,
-            track_name: self.current_track_name.clone(),
+        self.events.push(LocatedEvent {
+            event: Event {
+                time: self.cursor,
+                kind,
+                track_name: self.current_track_name.clone(),
+            },
+            origin: EditorOrigin {
+                placement: self.active_placement,
+                generated: self.loop_depth > 0,
+                ..EditorOrigin::default()
+            },
         });
         Ok(())
     }
@@ -254,7 +298,16 @@ fn expr_to_string(expr: &Expr) -> String {
 
 /// Compile a parsed program into one validated, finite event list.
 pub fn compile(program: &Program) -> Result<EventList, String> {
+    compile_internal(program, false).map(|output| output.score)
+}
+
+pub(crate) fn compile_for_editor(program: &Program) -> Result<EditorScore, String> {
+    compile_internal(program, true)
+}
+
+fn compile_internal(program: &Program, editor: bool) -> Result<EditorScore, String> {
     let mut ctx = CompileCtx::new();
+    ctx.placements = editor.then(Vec::new);
     let mut definitions = HashSet::new();
 
     // First pass: collect track definitions.
@@ -279,14 +332,22 @@ pub fn compile(program: &Program) -> Result<EventList, String> {
         compile_statement(&mut ctx, stmt)?;
     }
 
-    ctx.events.sort_by(|a, b| a.time.total_cmp(&b.time));
+    ctx.events.sort_by(|a, b| a.event.time.total_cmp(&b.event.time));
+    let mut events = Vec::with_capacity(ctx.events.len());
+    let mut origins = Vec::new();
+    for located in ctx.events {
+        events.push(located.event);
+        if editor {
+            origins.push(located.origin);
+        }
+    }
     let score = EventList {
         total_beats: ctx.cursor.max(ctx.max_cursor),
-        events: ctx.events,
+        events,
         end_mode: ctx.end_mode,
     };
     crate::package::validate_score(&score)?;
-    Ok(score)
+    Ok(EditorScore { score, cursor_beat: ctx.cursor, origins, placements: ctx.placements.unwrap_or_default() })
 }
 
 /// Compatibility entry point for the editor. Editor and playback validate identically.
@@ -307,8 +368,9 @@ fn compile_statement(ctx: &mut CompileCtx, stmt: &Statement) -> Result<(), Strin
             play_duration,
             args,
             step,
-            ..
-        } => inline_track_call(ctx, name, velocity, play_duration, args, step),
+            span_start,
+            span_end,
+        } => inline_track_call(ctx, name, velocity, play_duration, args, step, [*span_start, *span_end]),
         Statement::ConstDecl { name, value, .. } => {
             if ctx.consts.contains_key(name) || ctx.numbers.contains_key(name) {
                 return Err(format!("Duplicate constant '{name}'"));
@@ -482,6 +544,7 @@ fn inline_track_call(
     play_duration: &Option<DurationExpr>,
     args: &[Expr],
     step: &Option<DurationExpr>,
+    source: [usize; 2],
 ) -> Result<(), String> {
     ctx.step()?;
     if ctx.track_stack.len() >= MAX_TRACK_DEPTH || ctx.track_stack.iter().any(|track| track == name)
@@ -527,6 +590,21 @@ fn inline_track_call(
         valid_duration(step)?;
     }
 
+    let parent = ctx.active_placement;
+    let placement = ctx.placements.as_mut().map(|placements| {
+        let id = placements.len();
+        placements.push(EditorPlacement {
+            track: name.into(),
+            source_start: source[0],
+            source_end: source[1],
+            beat: cursor,
+            end_beat: cursor,
+            parent,
+            generated: ctx.loop_depth > 0,
+        });
+        id
+    });
+    ctx.active_placement = placement.or(parent);
     let first_event = ctx.events.len();
     let previous_extent = ctx.max_cursor;
     ctx.track_stack.push(name.into());
@@ -539,11 +617,11 @@ fn inline_track_call(
             .events
             .drain(first_event..)
             .filter_map(|mut event| {
-                if event.time >= end {
+                if event.event.time >= end {
                     return None;
                 }
-                if let EventKind::Note { gate, .. } = &mut event.kind {
-                    *gate = gate.min(end - event.time);
+                if let EventKind::Note { gate, .. } = &mut event.event.kind {
+                    *gate = gate.min(end - event.event.time);
                 }
                 Some(event)
             })
@@ -560,12 +638,24 @@ fn inline_track_call(
             if let EventKind::Note {
                 velocity: note_velocity,
                 ..
-            } = &mut event.kind
+            } = &mut event.event.kind
             {
                 *note_velocity *= velocity / 127.0;
             }
         }
     }
+    if let (Some(placements), Some(id)) = (&mut ctx.placements, placement) {
+        let end = ctx.events[first_event..].iter().fold(ctx.cursor, |end, located| {
+            let event = &located.event;
+            let gate = match &event.kind {
+                EventKind::Note { gate, .. } => *gate,
+                _ => 0.0,
+            };
+            end.max(event.time + gate)
+        });
+        placements[id].end_beat = end;
+    }
+    ctx.active_placement = parent;
     ctx.max_cursor = ctx.max_cursor.max(ctx.cursor);
     ctx.cursor = cursor + step.unwrap_or_default();
     ctx.default_note_length = note_length;
@@ -630,6 +720,9 @@ fn compile_track_statement(ctx: &mut CompileCtx, stmt: &TrackStatement) -> Resul
                 source_start: *span_start,
                 source_end: *span_end,
             })?;
+            if let Some(event) = ctx.events.last_mut() {
+                event.origin.step = Some(step);
+            }
             ctx.cursor += step;
             Ok(())
         }
@@ -645,7 +738,7 @@ fn compile_track_statement(ctx: &mut CompileCtx, stmt: &TrackStatement) -> Resul
                 .as_ref()
                 .map(|d| duration_to_beats(d, ctx.default_note_length));
 
-            for note in notes {
+            for (member, note) in notes.iter().enumerate() {
                 let note_dur = note
                     .audible_duration
                     .as_ref()
@@ -662,6 +755,7 @@ fn compile_track_statement(ctx: &mut CompileCtx, stmt: &TrackStatement) -> Resul
                     source_start: *span_start,
                     source_end: *span_end,
                 })?;
+                ctx.events.last_mut().unwrap().origin.chord_member = Some(member);
             }
 
             let step = ctx.resolve_duration(step_duration);
@@ -683,10 +777,12 @@ fn compile_track_statement(ctx: &mut CompileCtx, stmt: &TrackStatement) -> Resul
             body,
             ..
         } => {
+            ctx.loop_depth += 1;
             for _ in loop_range(init, condition, update)? {
                 ctx.step()?;
                 compile_track_body(ctx, body)?;
             }
+            ctx.loop_depth -= 1;
             Ok(())
         }
         TrackStatement::TrackCall {
@@ -695,8 +791,9 @@ fn compile_track_statement(ctx: &mut CompileCtx, stmt: &TrackStatement) -> Resul
             play_duration,
             args,
             step,
-            ..
-        } => inline_track_call(ctx, name, velocity, play_duration, args, step),
+            span_start,
+            span_end,
+        } => inline_track_call(ctx, name, velocity, play_duration, args, step, [*span_start, *span_end]),
         TrackStatement::Comment(_) => Ok(()),
     }
 }
@@ -788,9 +885,9 @@ fn cursor_walk_track_body(
 }
 
 /// Scan emitted events for the latest BPM and tuning property changes.
-fn extract_bpm_tuning(events: &[Event], bpm: &mut f64, tuning: &mut f64) {
+fn extract_bpm_tuning(events: &[LocatedEvent], bpm: &mut f64, tuning: &mut f64) {
     for event in events {
-        if let EventKind::SetProperty { target, value } = &event.kind {
+        if let EventKind::SetProperty { target, value } = &event.event.kind {
             match target.as_str() {
                 "track.beatsPerMinute" => {
                     if let Ok(v) = value.parse::<f64>() {

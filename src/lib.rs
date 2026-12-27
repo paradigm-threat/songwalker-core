@@ -83,6 +83,55 @@ pub fn compile_song(source: &str) -> Result<JsValue, JsValue> {
     serde_wasm_bindgen::to_value(&event_list).map_err(|e| JsValue::from_str(&format!("{e}")))
 }
 
+/// The editor projection and playback stream share the same compiled source revision.
+#[wasm_bindgen]
+pub struct SongDocument {
+    program: ast::Program,
+    output: compiler::EditorScore,
+    presets: Vec<String>,
+}
+
+#[wasm_bindgen]
+impl SongDocument {
+    #[wasm_bindgen(constructor)]
+    pub fn new(source: &str) -> Result<SongDocument, JsValue> {
+        let program = parse(source).map_err(|error| JsValue::from_str(&error.to_string()))?;
+        let output = compiler::compile_for_editor(&program).map_err(|error| JsValue::from_str(&error))?;
+        let presets = package::preset_names(&output.score);
+        Ok(Self { program, output, presets })
+    }
+
+    pub fn inspection(&self) -> Result<JsValue, JsValue> {
+        #[derive(serde::Serialize)]
+        struct Inspection<'a> {
+            program: &'a ast::Program,
+            score: &'a compiler::EventList,
+            cursor_beat: f64,
+            origins: &'a [compiler::EditorOrigin],
+            placements: &'a [compiler::EditorPlacement],
+            required_presets: &'a [String],
+        }
+        serde_wasm_bindgen::to_value(&Inspection {
+            program: &self.program,
+            score: &self.output.score,
+            cursor_beat: self.output.cursor_beat,
+            origins: &self.output.origins,
+            placements: &self.output.placements,
+            required_presets: &self.presets,
+        }).map_err(|error| JsValue::from_str(&error.to_string()))
+    }
+
+    pub fn stream(&self, sample_rate: u32, presets_json: &str) -> Result<SongStream, JsValue> {
+        SongStream::from_score(&self.output.score, &self.presets, sample_rate, presets_json)
+    }
+}
+
+/// Return the validated score and its editable source locations.
+#[wasm_bindgen]
+pub fn inspect_song(source: &str) -> Result<JsValue, JsValue> {
+    SongDocument::new(source)?.inspection()
+}
+
 /// Render a finite buffered WAV export for callers that explicitly request it.
 #[wasm_bindgen]
 pub fn render_song_wav(source: &str, sample_rate: u32) -> Result<Vec<u8>, JsValue> {
@@ -299,17 +348,7 @@ impl SongStream {
     pub fn new(source: &str, sample_rate: u32, presets_json: &str) -> Result<SongStream, JsValue> {
         let package =
             package::SongPackage::compile(source).map_err(|err| JsValue::from_str(&err))?;
-        let engine = registered_engine(sample_rate, presets_json, package.required_presets())?;
-        let timing =
-            package::score_timing(package.score()).map_err(|err| JsValue::from_str(&err))?;
-        let cursor = engine.render_cursor(package.score());
-        let frames = cursor.remaining();
-        Ok(Self {
-            cursor,
-            bpm: timing.bpm,
-            tuning_hz: timing.tuning_hz,
-            frames,
-        })
+        Self::from_score(package.score(), package.required_presets(), sample_rate, presets_json)
     }
 
     #[wasm_bindgen(getter)]
@@ -347,6 +386,21 @@ impl SongStream {
             .zip(&right[..count])
             .flat_map(|(left, right)| [*left as f32, *right as f32])
             .collect()
+    }
+}
+
+impl SongStream {
+    fn from_score(
+        score: &compiler::EventList,
+        required_presets: &[String],
+        sample_rate: u32,
+        presets_json: &str,
+    ) -> Result<Self, JsValue> {
+        let engine = registered_engine(sample_rate, presets_json, required_presets)?;
+        let timing = package::score_timing(score).map_err(|err| JsValue::from_str(&err))?;
+        let cursor = engine.render_cursor(score);
+        let frames = cursor.remaining();
+        Ok(Self { cursor, bpm: timing.bpm, tuning_hz: timing.tuning_hz, frames })
     }
 }
 

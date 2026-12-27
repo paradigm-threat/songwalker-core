@@ -212,7 +212,7 @@ pub(crate) fn validate_score(score: &EventList) -> Result<(), String> {
     Ok(())
 }
 
-fn preset_names(score: &EventList) -> Vec<String> {
+pub(crate) fn preset_names(score: &EventList) -> Vec<String> {
     let mut names = compiler::extract_preset_refs(score);
     names.extend(score.events.iter().filter_map(|event| match &event.kind {
         EventKind::Note { instrument, .. } => instrument.preset_ref.clone(),
