@@ -17,6 +17,8 @@ const MAX_DURATION_SECONDS: f64 = 60.0 * 60.0;
 pub struct SongPackage {
     format: String,
     presets: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    libraries: Vec<crate::libraries::SampleLibrary>,
     score: EventList,
 }
 
@@ -24,10 +26,18 @@ impl SongPackage {
     /// Compile a self-contained score. Runtime control flow needs a separate playback plan.
     pub fn compile(source: &str) -> Result<Self, String> {
         let program = crate::parse(source).map_err(|error| error.to_string())?;
-        let score = compiler::compile_strict(&program)?;
+        let compiled = compiler::compile_for_package(&program)?;
+        Self::from_compiled(compiled.score, compiled.libraries)
+    }
+
+    pub(crate) fn from_compiled(
+        score: EventList,
+        libraries: Vec<crate::libraries::SampleLibrary>,
+    ) -> Result<Self, String> {
         let package = Self {
             format: FORMAT.into(),
             presets: preset_names(&score),
+            libraries,
             score,
         };
         package.validate()?;
@@ -64,6 +74,10 @@ impl SongPackage {
         &self.score
     }
 
+    pub fn libraries(&self) -> &[crate::libraries::SampleLibrary] {
+        &self.libraries
+    }
+
     pub fn required_presets(&self) -> &[String] {
         &self.presets
     }
@@ -75,6 +89,7 @@ impl SongPackage {
                 self.format
             ));
         }
+        crate::libraries::validate(&self.libraries)?;
         validate_score(&self.score)?;
         if self.presets != preset_names(&self.score) {
             return Err("Preset manifest does not match the score".into());
@@ -107,6 +122,10 @@ pub(crate) fn score_timing_with_defaults(
 ) -> Result<ScoreTiming, String> {
     let mut bpm = None;
     let mut tuning = None;
+    let mut room_mix = None;
+    let mut delay_mix = None;
+    let mut chorus_mix = None;
+    let mut compressor_threshold = None;
     for event in &score.events {
         let EventKind::SetProperty { target, value } = &event.kind else {
             continue;
@@ -114,6 +133,10 @@ pub(crate) fn score_timing_with_defaults(
         let (slot, low, high) = match target.as_str() {
             "track.beatsPerMinute" => (&mut bpm, 6.0, 600.0),
             "track.tuningPitch" => (&mut tuning, 100.0, 1_000.0),
+            "song.roomMix" => (&mut room_mix, 0.0, 1.0),
+            "song.delayMix" => (&mut delay_mix, 0.0, 1.0),
+            "song.chorusMix" => (&mut chorus_mix, 0.0, 1.0),
+            "song.compressorThreshold" => (&mut compressor_threshold, -60.0, 0.0),
             _ => continue,
         };
         let number = value
@@ -198,7 +221,8 @@ pub(crate) fn validate_score(score: &EventList) -> Result<(), String> {
             EventKind::SetProperty { target, .. }
                 if !matches!(
                     target.as_str(),
-                    "track.beatsPerMinute" | "track.tuningPitch" | "track.instrument"
+                    "track.beatsPerMinute" | "track.tuningPitch" | "track.instrument" | "song.roomMix"
+                        | "song.delayMix" | "song.chorusMix" | "song.compressorThreshold"
                 ) =>
             {
                 return Err(format!("Unsupported property '{target}' in finite score"));

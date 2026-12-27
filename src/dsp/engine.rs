@@ -292,6 +292,70 @@ impl Default for MasterEffects {
     }
 }
 
+#[derive(Clone)]
+struct StreamEffects {
+    chorus: Option<Chorus>,
+    delay: Option<Delay>,
+    reverb: Option<Reverb>,
+    compressor: Option<Compressor>,
+}
+
+impl StreamEffects {
+    fn for_score(score: &EventList, rate: f64, room: Option<ReverbConfig>) -> Option<Self> {
+        let mut effects = Self { chorus: None, delay: None, reverb: None, compressor: None };
+        for event in &score.events {
+            let EventKind::SetProperty { target, value } = &event.kind else { continue };
+            let Ok(value) = value.parse::<f64>() else { continue };
+            match target.as_str() {
+                "song.chorusMix" if (0.0..=1.0).contains(&value) && effects.chorus.is_none() && value > 0.0 => {
+                    effects.chorus = Some(Chorus::with_params(rate, 0.4, 0.0012, value));
+                }
+                "song.delayMix" if (0.0..=1.0).contains(&value) && effects.delay.is_none() && value > 0.0 => {
+                    effects.delay = Some(Delay::with_params(rate, 0.25, 0.25, 0.25, value));
+                }
+                "song.roomMix" if room.is_none() && (0.0..=1.0).contains(&value)
+                    && effects.reverb.is_none() && value > 0.0 => {
+                    effects.reverb = Some(Reverb::with_params(rate, 0.5, 0.5, value));
+                }
+                "song.compressorThreshold" if (-60.0..=0.0).contains(&value) && effects.compressor.is_none() => {
+                    let mut compressor = Compressor::new(rate);
+                    compressor.threshold = value;
+                    effects.compressor = Some(compressor);
+                }
+                _ => {}
+            }
+        }
+        if let Some(room) = room {
+            effects.reverb = Some(Reverb::with_params(rate, room.room_size, room.damping, room.mix));
+        }
+        if effects.chorus.is_some() || effects.delay.is_some() || effects.reverb.is_some() || effects.compressor.is_some() {
+            Some(effects)
+        } else {
+            None
+        }
+    }
+
+    fn process(&mut self, mono: f32) -> (f32, f32) {
+        let mut frame = (mono, mono);
+        if let Some(chorus) = &mut self.chorus { frame = chorus.process(frame.0, frame.1); }
+        if let Some(delay) = &mut self.delay { frame = delay.process(frame.0, frame.1); }
+        if let Some(reverb) = &mut self.reverb { frame = reverb.process(frame.0, frame.1); }
+        if let Some(compressor) = &mut self.compressor { frame = compressor.process(frame.0, frame.1); }
+        frame
+    }
+
+    fn clear(&mut self) {
+        if let Some(chorus) = &mut self.chorus { chorus.clear(); }
+        if let Some(delay) = &mut self.delay { delay.clear(); }
+        if let Some(reverb) = &mut self.reverb { reverb.clear(); }
+        if let Some(compressor) = &mut self.compressor { compressor.clear(); }
+    }
+
+    fn has_tail(&self) -> bool {
+        self.reverb.is_some() || self.delay.is_some()
+    }
+}
+
 /// Stateful mono renderer for a finite event list. Output buffers are provided by the
 /// caller so pausing and continuing does not rebuild the voices or allocate an entire song.
 pub struct RenderCursor {
@@ -303,7 +367,7 @@ pub struct RenderCursor {
     next_note: usize,
     voices: Vec<ActiveVoice>,
     mixer: Mixer,
-    reverb: Option<Reverb>,
+    effects: Option<StreamEffects>,
     checkpoints: VecDeque<RenderCheckpoint>,
     checkpoint_interval: usize,
 }
@@ -312,7 +376,7 @@ struct RenderCheckpoint {
     position: usize,
     next_note: usize,
     voices: Vec<ActiveVoice>,
-    reverb: Option<Reverb>,
+    effects: Option<StreamEffects>,
 }
 
 impl RenderCursor {
@@ -380,10 +444,10 @@ impl RenderCursor {
             }
             let range = self.position - start..end - start;
             self.mixer.write_output(&mut output[range.clone()]);
-            if let Some(reverb) = &mut self.reverb {
+            if let Some(effects) = &mut self.effects {
                 for index in range {
                     let mono = output[index] as f32;
-                    let (wet_left, wet_right) = reverb.process(mono, mono);
+                    let (wet_left, wet_right) = effects.process(mono);
                     output[index] = f64::from(wet_left);
                     if let Some(right) = right.as_deref_mut() {
                         right[index] = f64::from(wet_right);
@@ -415,7 +479,7 @@ impl RenderCursor {
             position: self.position,
             next_note: self.next_note,
             voices: self.voices.clone(),
-            reverb: self.reverb.clone(),
+            effects: self.effects.clone(),
         });
     }
 
@@ -434,13 +498,13 @@ impl RenderCursor {
             self.position = saved.position;
             self.next_note = saved.next_note;
             self.voices.clone_from(&saved.voices);
-            self.reverb.clone_from(&saved.reverb);
+            self.effects.clone_from(&saved.effects);
         } else if self.position > position {
             self.position = 0;
             self.next_note = 0;
             self.voices.clear();
-            if let Some(reverb) = &mut self.reverb {
-                reverb.clear();
+            if let Some(effects) = &mut self.effects {
+                effects.clear();
             }
         }
 
@@ -552,10 +616,9 @@ impl AudioEngine {
         scheduled.sort_by_key(|n| n.start_sample);
 
         // Compute total output length based on EndMode
-        // Default envelope release is 0.3s (from Envelope::new)
-        let default_release = 0.3_f64;
-        // Extra tail for effects (reverb, etc.) — future-proofing
-        let effects_tail_samples = (0.5 * self.sample_rate) as usize;
+        let effects = StreamEffects::for_score(event_list, self.sample_rate, room);
+        let tail_seconds = if effects.as_ref().is_some_and(StreamEffects::has_tail) { 1.5 } else { 0.5 };
+        let effects_tail_samples = (tail_seconds * self.sample_rate) as usize;
 
         let total_samples = match event_list.end_mode {
             EndMode::Gate => {
@@ -572,7 +635,7 @@ impl AudioEngine {
                 let max_release = scheduled
                     .iter()
                     .map(|n| {
-                        let rel = n.instrument.release.unwrap_or(default_release);
+                        let rel = self.release_seconds(&n.instrument);
                         n.release_sample + (rel * self.sample_rate) as usize
                     })
                     .max()
@@ -584,7 +647,7 @@ impl AudioEngine {
                 let max_tail = scheduled
                     .iter()
                     .map(|n| {
-                        let rel = n.instrument.release.unwrap_or(default_release);
+                        let rel = self.release_seconds(&n.instrument);
                         n.release_sample + (rel * self.sample_rate) as usize + effects_tail_samples
                     })
                     .max()
@@ -602,11 +665,17 @@ impl AudioEngine {
             next_note: 0,
             voices: Vec::with_capacity(self.max_voices),
             mixer: Mixer::new(),
-            reverb: room.map(|room| {
-                Reverb::with_params(self.sample_rate, room.room_size, room.damping, room.mix)
-            }),
+            effects,
             checkpoints: VecDeque::new(),
             checkpoint_interval: ((self.sample_rate * 15.0) as usize).max(1),
+        }
+    }
+
+    fn release_seconds(&self, instrument: &crate::compiler::InstrumentConfig) -> f64 {
+        match instrument.preset_ref.as_ref().and_then(|name| self.preset_registry.get(name)).map(AsRef::as_ref) {
+            Some(RegisteredPreset::Sampler(sampler)) => sampler.envelope.as_ref().map_or(0.1, |env| env.release),
+            Some(RegisteredPreset::Composite(composite)) => composite.release_seconds(),
+            None => instrument.release.unwrap_or(0.3),
         }
     }
 
@@ -620,14 +689,9 @@ impl AudioEngine {
             let midi_note = note_to_midi_from_freq(note.frequency, tuning_pitch);
             match preset.as_ref() {
                 RegisteredPreset::Sampler(sampler) => {
-                    if let Some(zone) = sampler.find_zone(midi_note) {
-                        let mut voice = SamplerVoice::new(
-                            zone,
-                            midi_note,
-                            note.velocity,
-                            tuning_pitch,
-                            self.sample_rate,
-                        );
+                    if let Some(mut voice) = sampler.start_voice(
+                        midi_note, note.velocity, tuning_pitch, self.sample_rate
+                    ) {
                         voice.release_sample = note.release_sample;
                         return ActiveVoice::Sampler(voice);
                     }
@@ -656,11 +720,16 @@ impl AudioEngine {
     /// Returns (left_channel, right_channel) as separate vectors.
     /// Effects are applied in order: Chorus -> Delay -> Reverb -> Compressor
     pub fn render_stereo(&self, event_list: &EventList, effects: Option<&MasterEffects>) -> (Vec<f32>, Vec<f32>) {
-        let mono = self.render(event_list);
-
-        // Convert mono to stereo f32
-        let mut left: Vec<f32> = mono.iter().map(|&s| s as f32).collect();
-        let mut right = left.clone();
+        let mut cursor = self.render_cursor(event_list);
+        let mut left = Vec::with_capacity(cursor.remaining());
+        let mut right = Vec::with_capacity(cursor.remaining());
+        let mut block_l = [0.0; 1024];
+        let mut block_r = [0.0; 1024];
+        while cursor.remaining() > 0 {
+            let count = cursor.render_stereo_into(&mut block_l, &mut block_r);
+            left.extend(block_l[..count].iter().map(|sample| *sample as f32));
+            right.extend(block_r[..count].iter().map(|sample| *sample as f32));
+        }
 
         // Apply effects if configured
         if let Some(fx) = effects {
@@ -717,19 +786,15 @@ impl AudioEngine {
 
     /// Render to interleaved stereo i16 PCM (for WAV export).
     pub fn render_pcm_i16(&self, event_list: &EventList) -> Vec<i16> {
-        let mono = self.render(event_list);
-        let mut stereo = Vec::with_capacity(mono.len() * 2);
-        for &s in &mono {
-            let sample = (s * 32767.0).round().clamp(-32768.0, 32767.0) as i16;
-            stereo.push(sample); // L
-            stereo.push(sample); // R
-        }
-        stereo
+        self.render_pcm_i16_from_channels(self.render_stereo(event_list, None))
     }
 
     /// Render to interleaved stereo i16 PCM with effects (for WAV export).
     pub fn render_pcm_i16_with_effects(&self, event_list: &EventList, effects: &MasterEffects) -> Vec<i16> {
-        let (left, right) = self.render_stereo(event_list, Some(effects));
+        self.render_pcm_i16_from_channels(self.render_stereo(event_list, Some(effects)))
+    }
+
+    fn render_pcm_i16_from_channels(&self, (left, right): (Vec<f32>, Vec<f32>)) -> Vec<i16> {
         let mut stereo = Vec::with_capacity(left.len() * 2);
         for i in 0..left.len() {
             let l = (left[i] as f64 * 32767.0).round().clamp(-32768.0, 32767.0) as i16;

@@ -138,6 +138,10 @@ impl Compressor {
         (left * gain, right * gain)
     }
 
+    pub(crate) fn clear(&mut self) {
+        self.envelope = 0.0;
+    }
+
     /// Process a block of stereo audio in-place.
     pub fn process_block(&mut self, left: &mut [f32], right: &mut [f32]) {
         for i in 0..left.len().min(right.len()) {

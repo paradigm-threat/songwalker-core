@@ -314,6 +314,12 @@ impl Parser {
         let start_span = self.span().start;
         let name = self.expect_ident()?;
 
+        if name == "rest" {
+            let duration = self.try_parse_duration()?.unwrap_or(DurationExpr::Dots(1));
+            let end_span = self.tokens[self.pos.saturating_sub(1)].span.end;
+            return Ok(TrackStatement::Rest { duration, span_start: start_span, span_end: end_span });
+        }
+
         // Check for assignment: `name.prop = value` or `name = value`
         // Distinguish `name.prop` (property access) from `name .` (dot shorthand):
         // If Dot is followed by an Ident, it's property access.
@@ -605,14 +611,25 @@ impl Parser {
     // ── Expressions ─────────────────────────────────────────
 
     fn parse_call_args(&mut self) -> Result<Vec<Expr>, ParseError> {
-        let mut args = Vec::new();
-        if !self.check(&Token::RParen) {
-            args.push(self.parse_expr()?);
-            while self.eat(&Token::Comma) {
-                args.push(self.parse_expr()?);
+        self.parse_expression_list(&Token::RParen, Self::parse_expr)
+    }
+
+    fn parse_expression_list<T>(
+        &mut self,
+        end: &Token,
+        parse: fn(&mut Self) -> Result<T, ParseError>,
+    ) -> Result<Vec<T>, ParseError> {
+        let mut values = Vec::new();
+        self.skip_newlines_collecting_comments();
+        while !self.check(end) {
+            values.push(parse(self)?);
+            self.skip_newlines_collecting_comments();
+            if !self.eat(&Token::Comma) {
+                break;
             }
+            self.skip_newlines_collecting_comments();
         }
-        Ok(args)
+        Ok(values)
     }
 
     fn parse_expr(&mut self) -> Result<Expr, ParseError> {
@@ -679,29 +696,14 @@ impl Parser {
 
     fn parse_array_expr(&mut self) -> Result<Expr, ParseError> {
         self.expect(&Token::LBracket)?;
-        let mut items = Vec::new();
-        if !self.check(&Token::RBracket) {
-            items.push(self.parse_expr()?);
-            while self.eat(&Token::Comma) {
-                items.push(self.parse_expr()?);
-            }
-        }
+        let items = self.parse_expression_list(&Token::RBracket, Self::parse_expr)?;
         self.expect(&Token::RBracket)?;
         Ok(Expr::Array(items))
     }
 
     fn parse_object_expr(&mut self) -> Result<Expr, ParseError> {
         self.expect(&Token::LBrace)?;
-        let mut props = Vec::new();
-        if !self.check(&Token::RBrace) {
-            props.push(self.parse_obj_prop()?);
-            while self.eat(&Token::Comma) {
-                if self.check(&Token::RBrace) {
-                    break; // trailing comma
-                }
-                props.push(self.parse_obj_prop()?);
-            }
-        }
+        let props = self.parse_expression_list(&Token::RBrace, Self::parse_obj_prop)?;
         self.expect(&Token::RBrace)?;
         Ok(Expr::ObjectLit(props))
     }

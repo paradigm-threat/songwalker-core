@@ -2,8 +2,10 @@ pub mod ast;
 pub mod compiler;
 pub mod cues;
 pub mod dsp;
+mod editor_move;
 pub mod error;
 pub mod lexer;
+pub mod libraries;
 pub mod package;
 pub mod parser;
 pub mod preset;
@@ -86,6 +88,7 @@ pub fn compile_song(source: &str) -> Result<JsValue, JsValue> {
 /// The editor projection and playback stream share the same compiled source revision.
 #[wasm_bindgen]
 pub struct SongDocument {
+    source: String,
     program: ast::Program,
     output: compiler::EditorScore,
     presets: Vec<String>,
@@ -98,7 +101,7 @@ impl SongDocument {
         let program = parse(source).map_err(|error| JsValue::from_str(&error.to_string()))?;
         let output = compiler::compile_for_editor(&program).map_err(|error| JsValue::from_str(&error))?;
         let presets = package::preset_names(&output.score);
-        Ok(Self { program, output, presets })
+        Ok(Self { source: source.to_owned(), program, output, presets })
     }
 
     pub fn inspection(&self) -> Result<JsValue, JsValue> {
@@ -110,6 +113,7 @@ impl SongDocument {
             origins: &'a [compiler::EditorOrigin],
             placements: &'a [compiler::EditorPlacement],
             required_presets: &'a [String],
+            libraries: &'a [libraries::SampleLibrary],
         }
         serde_wasm_bindgen::to_value(&Inspection {
             program: &self.program,
@@ -118,7 +122,18 @@ impl SongDocument {
             origins: &self.output.origins,
             placements: &self.output.placements,
             required_presets: &self.presets,
+            libraries: &self.output.libraries,
         }).map_err(|error| JsValue::from_str(&error.to_string()))
+    }
+
+    pub fn note_move(&self, event_index: usize) -> Result<editor_move::NoteMove, JsValue> {
+        editor_move::NoteMove::prepare(&self.source, &self.output, event_index).map_err(JsValue::from_str)
+    }
+
+    pub fn package_bytes(&self) -> Result<Vec<u8>, JsValue> {
+        package::SongPackage::from_compiled(self.output.score.clone(), self.output.libraries.clone())
+            .and_then(|package| package.to_bytes())
+            .map_err(|error| JsValue::from_str(&error))
     }
 
     pub fn stream(&self, sample_rate: u32, presets_json: &str) -> Result<SongStream, JsValue> {
@@ -130,6 +145,21 @@ impl SongDocument {
 #[wasm_bindgen]
 pub fn inspect_song(source: &str) -> Result<JsValue, JsValue> {
     SongDocument::new(source)?.inspection()
+}
+
+/// Read dependencies from a validated score package without running its source.
+#[wasm_bindgen]
+pub fn inspect_song_package(bytes: &[u8]) -> Result<JsValue, JsValue> {
+    let package = package::SongPackage::from_bytes(bytes).map_err(|error| JsValue::from_str(&error))?;
+    #[derive(serde::Serialize)]
+    struct Dependencies<'a> {
+        required_presets: &'a [String],
+        libraries: &'a [libraries::SampleLibrary],
+    }
+    serde_wasm_bindgen::to_value(&Dependencies {
+        required_presets: package.required_presets(),
+        libraries: package.libraries(),
+    }).map_err(|error| JsValue::from_str(&error.to_string()))
 }
 
 /// Render a finite buffered WAV export for callers that explicitly request it.
@@ -172,11 +202,23 @@ enum WasmLoadedChild {
         zones: Vec<WasmLoadedZone>,
         #[serde(default, rename = "isDrumKit")]
         is_drum_kit: bool,
+        #[serde(default)]
+        envelope: Option<preset::ADSRConfig>,
+    },
+    Composite {
+        mode: String,
+        children: Vec<WasmLoadedChild>,
+        #[serde(default, rename = "mixLevels")]
+        mix_levels: Option<Vec<f64>>,
+        #[serde(default, rename = "splitPoints")]
+        split_points: Option<Vec<u8>>,
     },
     Oscillator {
         waveform: String,
         #[serde(default)]
         mixer: Option<f64>,
+        #[serde(default)]
+        detune: Option<f64>,
         #[serde(default)]
         attack: Option<f64>,
         #[serde(default)]
@@ -212,6 +254,8 @@ struct WasmLoadedPreset {
     /// Mix levels for layer mode.
     #[serde(default, rename = "mixLevels")]
     mix_levels: Option<Vec<f64>>,
+    #[serde(default, rename = "splitPoints")]
+    split_points: Option<Vec<u8>>,
 }
 
 /// Build a sampler from zones.
@@ -235,12 +279,20 @@ fn build_sampler_from_zones(zones: &[WasmLoadedZone], is_drum_kit: bool) -> dsp:
 /// Build a composite child from the WASM data.
 fn build_composite_child(child: &WasmLoadedChild) -> dsp::composite::CompositeChild {
     match child {
-        WasmLoadedChild::Sampler { zones, is_drum_kit } => {
-            dsp::composite::CompositeChild::Sampler(build_sampler_from_zones(zones, *is_drum_kit))
+        WasmLoadedChild::Sampler { zones, is_drum_kit, envelope } => {
+            let mut sampler = build_sampler_from_zones(zones, *is_drum_kit);
+            sampler.envelope = envelope.clone();
+            dsp::composite::CompositeChild::Sampler(sampler)
+        }
+        WasmLoadedChild::Composite { mode, children, mix_levels, split_points } => {
+            dsp::composite::CompositeChild::Composite(Box::new(build_composite(
+                mode, children, mix_levels.clone(), split_points.clone(),
+            )))
         }
         WasmLoadedChild::Oscillator {
             waveform,
             mixer,
+            detune,
             attack,
             decay,
             sustain,
@@ -248,6 +300,7 @@ fn build_composite_child(child: &WasmLoadedChild) -> dsp::composite::CompositeCh
         } => dsp::composite::CompositeChild::Oscillator(compiler::InstrumentConfig {
             waveform: waveform.clone(),
             mixer: *mixer,
+            detune: *detune,
             attack: *attack,
             decay: *decay,
             sustain: *sustain,
@@ -257,40 +310,32 @@ fn build_composite_child(child: &WasmLoadedChild) -> dsp::composite::CompositeCh
     }
 }
 
+fn build_composite(
+    mode: &str,
+    children: &[WasmLoadedChild],
+    mix_levels: Option<Vec<f64>>,
+    split_points: Option<Vec<u8>>,
+) -> dsp::composite::CompositeInstrument {
+    let children = children.iter().map(build_composite_child).collect();
+    match mode {
+        "split" => dsp::composite::CompositeInstrument::new_split(children, split_points),
+        // Existing packages use the legacy layer behavior for chain presets.
+        "chain" => dsp::composite::CompositeInstrument::new_layer(children, None),
+        _ => dsp::composite::CompositeInstrument::new_layer(children, mix_levels),
+    }
+}
+
 /// Build a preset (sampler or composite) from the WASM-transferred data.
 fn build_preset(preset: &WasmLoadedPreset) -> dsp::engine::RegisteredPreset {
-    // Check if this is a composite preset
-    let is_composite =
-        preset.preset_type.as_deref() == Some("composite") || !preset.children.is_empty();
-
-    if is_composite {
-        let children: Vec<dsp::composite::CompositeChild> =
-            preset.children.iter().map(build_composite_child).collect();
-
-        let mode = match preset.mode.as_deref() {
-            Some("split") => dsp::composite::CompositeMode::Split,
-            Some("chain") => dsp::composite::CompositeMode::Chain,
-            _ => dsp::composite::CompositeMode::Layer,
-        };
-
-        let composite = match mode {
-            dsp::composite::CompositeMode::Layer => {
-                dsp::composite::CompositeInstrument::new_layer(children, preset.mix_levels.clone())
-            }
-            dsp::composite::CompositeMode::Split => {
-                dsp::composite::CompositeInstrument::new_split(children, None)
-            }
-            dsp::composite::CompositeMode::Chain => {
-                // Chain mode uses layer structure for now (effects not fully impl)
-                dsp::composite::CompositeInstrument::new_layer(children, None)
-            }
-        };
-
-        dsp::engine::RegisteredPreset::Composite(composite)
+    if preset.preset_type.as_deref() == Some("composite") || !preset.children.is_empty() {
+        dsp::engine::RegisteredPreset::Composite(build_composite(
+            preset.mode.as_deref().unwrap_or("layer"),
+            &preset.children,
+            preset.mix_levels.clone(),
+            preset.split_points.clone(),
+        ))
     } else {
-        // Simple sampler preset
-        let sampler = build_sampler_from_zones(&preset.zones, preset.is_drum_kit);
-        dsp::engine::RegisteredPreset::Sampler(sampler)
+        dsp::engine::RegisteredPreset::Sampler(build_sampler_from_zones(&preset.zones, preset.is_drum_kit))
     }
 }
 
@@ -348,6 +393,12 @@ impl SongStream {
     pub fn new(source: &str, sample_rate: u32, presets_json: &str) -> Result<SongStream, JsValue> {
         let package =
             package::SongPackage::compile(source).map_err(|err| JsValue::from_str(&err))?;
+        Self::from_score(package.score(), package.required_presets(), sample_rate, presets_json)
+    }
+
+    /// Replay a compiled score without evaluating its source on the receiver.
+    pub fn from_package(bytes: &[u8], sample_rate: u32, presets_json: &str) -> Result<SongStream, JsValue> {
+        let package = package::SongPackage::from_bytes(bytes).map_err(|error| JsValue::from_str(&error))?;
         Self::from_score(package.score(), package.required_presets(), sample_rate, presets_json)
     }
 

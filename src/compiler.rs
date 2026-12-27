@@ -144,10 +144,10 @@ pub struct CursorContext {
 
 #[derive(Debug, Clone, Copy, Default, Serialize, PartialEq)]
 pub(crate) struct EditorOrigin {
-    placement: Option<usize>,
-    chord_member: Option<usize>,
-    step: Option<f64>,
-    generated: bool,
+    pub(crate) placement: Option<usize>,
+    pub(crate) chord_member: Option<usize>,
+    pub(crate) step: Option<f64>,
+    pub(crate) generated: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -167,6 +167,7 @@ struct LocatedEvent {
 }
 
 pub(crate) struct EditorScore {
+    pub libraries: Vec<crate::libraries::SampleLibrary>,
     pub score: EventList,
     pub cursor_beat: f64,
     pub origins: Vec<EditorOrigin>,
@@ -301,11 +302,16 @@ pub fn compile(program: &Program) -> Result<EventList, String> {
     compile_internal(program, false).map(|output| output.score)
 }
 
+pub(crate) fn compile_for_package(program: &Program) -> Result<EditorScore, String> {
+    compile_internal(program, false)
+}
+
 pub(crate) fn compile_for_editor(program: &Program) -> Result<EditorScore, String> {
     compile_internal(program, true)
 }
 
 fn compile_internal(program: &Program, editor: bool) -> Result<EditorScore, String> {
+    let libraries = crate::libraries::declarations(program)?;
     let mut ctx = CompileCtx::new();
     ctx.placements = editor.then(Vec::new);
     let mut definitions = HashSet::new();
@@ -347,7 +353,7 @@ fn compile_internal(program: &Program, editor: bool) -> Result<EditorScore, Stri
         end_mode: ctx.end_mode,
     };
     crate::package::validate_score(&score)?;
-    Ok(EditorScore { score, cursor_beat: ctx.cursor, origins, placements: ctx.placements.unwrap_or_default() })
+    Ok(EditorScore { score, libraries, cursor_beat: ctx.cursor, origins, placements: ctx.placements.unwrap_or_default() })
 }
 
 /// Compatibility entry point for the editor. Editor and playback validate identically.
@@ -362,6 +368,7 @@ fn compile_statement(ctx: &mut CompileCtx, stmt: &Statement) -> Result<(), Strin
             // Already collected in first pass; skip.
             Ok(())
         }
+        Statement::TrackCall { name, .. } if name == "library" => Ok(()),
         Statement::TrackCall {
             name,
             velocity,
@@ -486,7 +493,8 @@ fn evaluate_instrument_expr(ctx: &CompileCtx, expr: &Expr) -> Result<InstrumentC
 /// Handle an assignment statement (works for both top-level and track body).
 fn compile_assignment(ctx: &mut CompileCtx, target: &str, value: &Expr) -> Result<(), String> {
     match target {
-        "track.beatsPerMinute" | "track.tuningPitch" | "track.a4Frequency" => {
+        "track.beatsPerMinute" | "track.tuningPitch" | "track.a4Frequency"
+        | "song.roomMix" | "song.delayMix" | "song.chorusMix" | "song.compressorThreshold" => {
             let value =
                 numeric_value(ctx, value).ok_or_else(|| format!("{target} needs a number"))?;
             let target = if target == "track.a4Frequency" {
