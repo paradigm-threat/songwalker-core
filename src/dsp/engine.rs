@@ -414,7 +414,7 @@ impl StreamEffects {
 /// caller so pausing and continuing does not rebuild the voices or allocate an entire song.
 pub struct RenderCursor {
     engine: AudioEngine,
-    scheduled: Vec<ScheduledNote>,
+    scheduled: Arc<[ScheduledNote]>,
     tuning_pitch: f64,
     total_samples: usize,
     position: usize,
@@ -563,13 +563,42 @@ impl RenderCursor {
         self.engine.preset_registry.contains_key(name)
     }
 
+    /// Prepare different monitor settings using the same immutable song schedule.
+    pub(crate) fn monitor_variant(&self) -> Self {
+        let mut effects = self.effects.clone();
+        if let Some(state) = &mut effects { state.clear(); }
+        Self {
+            engine: self.engine.clone(),
+            scheduled: self.scheduled.clone(),
+            tuning_pitch: self.tuning_pitch,
+            total_samples: self.total_samples,
+            position: 0,
+            next_note: 0,
+            voices: Vec::with_capacity(self.engine.max_voices),
+            monitor_mix: self.monitor_mix.clone(),
+            mixer: Mixer::new(),
+            effects,
+            effect_settings: self.effect_settings.clone(),
+            checkpoints: VecDeque::new(),
+            loop_checkpoint: None,
+            checkpoint_interval: self.checkpoint_interval,
+        }
+    }
+
+    pub(crate) fn adopt_loop_monitor(&mut self, prepared: &Self) {
+        if Arc::ptr_eq(&self.scheduled, &prepared.scheduled) {
+            self.apply_monitor_mix(prepared.monitor_mix.clone());
+            self.loop_checkpoint = Some(prepared.checkpoint());
+        }
+    }
+
     pub(crate) fn reuse_earlier_state(&mut self, previous: &Self, target: usize) {
         if self.monitor_mix != previous.monitor_mix || self.tuning_pitch != previous.tuning_pitch
             || self.effect_settings != previous.effect_settings
         {
             return;
         }
-        let same = self.scheduled.iter().zip(&previous.scheduled)
+        let same = self.scheduled.iter().zip(previous.scheduled.iter())
             .take_while(|(left, right)| left == right).count();
         let bound = self.scheduled.get(same).into_iter().chain(previous.scheduled.get(same))
             .fold(target.min(self.total_samples), |bound, note| bound.min(note.start_sample));
@@ -597,6 +626,10 @@ impl RenderCursor {
             muted: muted.iter().map(|id| *id as usize).collect(),
             backing: if backing.is_finite() { backing.clamp(0.0, 1.0) } else { 0.0 },
         };
+        self.apply_monitor_mix(mix);
+    }
+
+    fn apply_monitor_mix(&mut self, mix: MonitorMix) {
         if self.monitor_mix == mix { return; }
         self.monitor_mix = mix;
         self.checkpoints.clear();
@@ -807,7 +840,7 @@ impl AudioEngine {
 
         RenderCursor {
             engine: self.clone(),
-            scheduled,
+            scheduled: scheduled.into(),
             tuning_pitch,
             total_samples,
             position: 0,

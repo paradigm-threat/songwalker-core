@@ -221,6 +221,8 @@ struct CompileCtx {
     /// Active parameter bindings during track body compilation.
     param_bindings: HashMap<String, ResolvedInstrument>,
     instrument_ids: HashMap<String, usize>,
+    instrument_sites: HashMap<String, String>,
+    instrument_counts: HashMap<String, usize>,
     instruments: Vec<EditorInstrument>,
 }
 
@@ -250,6 +252,8 @@ impl CompileCtx {
             expansion_steps: 0,
             param_bindings: HashMap::new(),
             instrument_ids: HashMap::new(),
+            instrument_sites: HashMap::new(),
+            instrument_counts: HashMap::new(),
             instruments: Vec::new(),
         }
     }
@@ -483,7 +487,16 @@ fn bind_instrument(
     }
     let config = evaluate_instrument_expr(ctx, expr)?;
     let origin = ctx.placements.is_some().then(|| {
-        let (key, name) = identification();
+        let (mut key, name) = identification();
+        if name.is_none() {
+            let scope = ctx.current_track_name.as_deref().unwrap_or("$song");
+            key = ctx.instrument_sites.entry(key).or_insert_with(|| {
+                let count = ctx.instrument_counts.entry(scope.to_owned()).or_default();
+                let stable = format!("inline:{scope}:{count}");
+                *count += 1;
+                stable
+            }).clone();
+        }
         *ctx.instrument_ids.entry(key.clone()).or_insert_with(|| {
             let id = ctx.instruments.len();
             let name = name.or_else(|| config.preset_ref.clone()).unwrap_or_else(|| config.waveform.clone());

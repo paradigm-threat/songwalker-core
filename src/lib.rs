@@ -462,6 +462,15 @@ impl SongStream {
         self.cursor.reuse_earlier_state(&previous.cursor, frame);
     }
 
+    /// Prepare a checkpoint for a new loop mix without interrupting queued playback.
+    pub fn monitor_variant(&self) -> SongStream {
+        Self { cursor: self.cursor.monitor_variant(), bpm: self.bpm, tuning_hz: self.tuning_hz, frames: self.frames }
+    }
+
+    pub fn adopt_loop_monitor(&mut self, prepared: &SongStream) {
+        self.cursor.adopt_loop_monitor(&prepared.cursor);
+    }
+
     pub fn next_stereo(&mut self, frames: usize) -> Vec<f32> {
         let count = frames.min(4096).min(self.cursor.remaining());
         let mut left = [0.0; 4096];
