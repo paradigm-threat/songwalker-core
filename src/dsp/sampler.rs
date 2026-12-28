@@ -6,7 +6,7 @@
 
 use std::sync::Arc;
 
-use crate::preset::{SampleZone, sample_playback_rate};
+use crate::preset::{ADSRConfig, SampleZone, sample_playback_rate};
 
 /// A single sample buffer loaded into memory.
 #[derive(Debug, Clone)]
@@ -110,11 +110,23 @@ impl LoadedZone {
 pub struct Sampler {
     pub zones: Vec<LoadedZone>,
     pub is_drum_kit: bool,
+    pub envelope: Option<ADSRConfig>,
 }
 
 impl Sampler {
     pub fn new(zones: Vec<LoadedZone>, is_drum_kit: bool) -> Self {
-        Sampler { zones, is_drum_kit }
+        Sampler { zones, is_drum_kit, envelope: None }
+    }
+
+    pub fn start_voice(&self, midi: u8, velocity: f64, tuning: f64, rate: f64) -> Option<SamplerVoice> {
+        let mut voice = SamplerVoice::new(self.find_zone(midi)?, midi, velocity, tuning, rate);
+        if let Some(envelope) = &self.envelope {
+            voice.envelope.attack = envelope.attack;
+            voice.envelope.decay = envelope.decay;
+            voice.envelope.sustain = envelope.sustain;
+            voice.envelope.release = envelope.release;
+        }
+        Some(voice)
     }
 
     /// Find the best zone for a given MIDI note.
@@ -164,6 +176,7 @@ struct SamplerEnvelope {
     sample_rate: f64,
     state: EnvState,
     level: f64,
+    release_from: f64,
     samples_in_state: usize,
 }
 
@@ -187,6 +200,7 @@ impl SamplerEnvelope {
             sample_rate,
             state: EnvState::Idle,
             level: 0.0,
+            release_from: 0.0,
             samples_in_state: 0,
         }
     }
@@ -197,7 +211,8 @@ impl SamplerEnvelope {
     }
 
     fn note_off(&mut self) {
-        if self.state != EnvState::Done && self.state != EnvState::Idle {
+        if !matches!(self.state, EnvState::Idle | EnvState::Release | EnvState::Done) {
+            self.release_from = self.level;
             self.state = EnvState::Release;
             self.samples_in_state = 0;
         }
@@ -241,7 +256,7 @@ impl SamplerEnvelope {
                     self.level = 0.0;
                 } else {
                     let t = self.samples_in_state as f64 / release_samples as f64;
-                    self.level = self.sustain * (1.0 - t);
+                    self.level = self.release_from * (1.0 - t);
                 }
                 self.level
             }

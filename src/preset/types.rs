@@ -234,6 +234,13 @@ pub enum AudioReference {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         sha256: Option<String>,
     },
+    /// Ordered HTTPS origins serving the same verified sample bytes.
+    VerifiedSample {
+        origins: Vec<String>,
+        bytes: usize,
+        sha256: String,
+        codec: AudioCodec,
+    },
     /// Content-addressed storage (hash-based lookup).
     ContentAddressed {
         hash: String,
@@ -481,6 +488,19 @@ pub fn gm_category_display(program: u8) -> &'static str {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn verified_sample_descriptor_roundtrip() {
+        let descriptor = serde_json::json!({
+            "type": "verified-sample",
+            "codec": "wav",
+            "bytes": 128,
+            "sha256": "00".repeat(32),
+            "origins": ["https://primary.example/sample.wav", "https://mirror.example/sample.wav"]
+        });
+        let reference: super::AudioReference = serde_json::from_value(descriptor.clone()).unwrap();
+        assert_eq!(serde_json::to_value(reference).unwrap(), descriptor);
+    }
+
     use super::*;
 
     // ── Playback Rate Tests (S-1 through S-10) ──

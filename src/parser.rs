@@ -5,11 +5,17 @@ use crate::token::{Spanned, Token, token_to_string};
 pub struct Parser {
     tokens: Vec<Spanned>,
     pos: usize,
+    legacy_rests: bool,
 }
 
 impl Parser {
     pub fn new(tokens: Vec<Spanned>) -> Self {
-        Parser { tokens, pos: 0 }
+        Parser { tokens, pos: 0, legacy_rests: false }
+    }
+
+    pub(crate) fn with_legacy_rests(mut self, enabled: bool) -> Self {
+        self.legacy_rests = enabled;
+        self
     }
 
     // ── Helpers ──────────────────────────────────────────────
@@ -256,6 +262,17 @@ impl Parser {
         }
     }
 
+    pub(crate) fn standalone_duration(source: &str) -> Option<DurationExpr> {
+        let tokens = crate::lexer::Lexer::new(source).tokenize().ok()?;
+        let mut parser = Self::new(tokens);
+        if let TrackStatement::Rest { duration, .. } = parser.parse_track_statement().ok()? {
+            if parser.is_at_end() {
+                return Some(duration);
+            }
+        }
+        None
+    }
+
     // ── Ident-leading statement (note event or track call) ──
 
     fn parse_ident_statement(&mut self, _in_track: bool) -> Result<Statement, ParseError> {
@@ -314,10 +331,18 @@ impl Parser {
         let start_span = self.span().start;
         let name = self.expect_ident()?;
 
+        if self.legacy_rests && name == "rest"
+            && !self.check(&Token::LParen) && !self.assignment_follows()
+        {
+            let duration = self.try_parse_duration()?.unwrap_or(DurationExpr::Dots(1));
+            let end_span = self.tokens[self.pos.saturating_sub(1)].span.end;
+            return Ok(TrackStatement::Rest { duration, span_start: start_span, span_end: end_span });
+        }
+
         // Check for assignment: `name.prop = value` or `name = value`
-        // Distinguish `name.prop` (property access) from `name .` (dot shorthand):
-        // If Dot is followed by an Ident, it's property access.
-        if self.check(&Token::Dot) && matches!(self.peek_at(1), Token::Ident(_)) {
+        // A dot before another note can be a step duration. Require an assignment
+        // operator before interpreting the dotted name as a property.
+        if self.check(&Token::Dot) && self.assignment_follows() {
             let target = self.parse_dotted_ident_rest(name)?;
             self.expect(&Token::Eq)?;
             let value = self.parse_expr()?;
@@ -357,6 +382,13 @@ impl Parser {
             })
         } else {
             // Note event: pitch was `name`, parse optional step duration
+            if crate::dsp::engine::note_to_midi(&name).is_none() {
+                return Err(ParseError::UnexpectedToken {
+                    expected: "a note pitch such as C4 or a track call".into(),
+                    span: crate::token::Span { start: start_span, end: start_span + name.len() },
+                    found: Token::Ident(name),
+                });
+            }
             let step = self.try_parse_duration()?;
             let end_span = self.tokens[self.pos.saturating_sub(1)].span.end;
             Ok(TrackStatement::NoteEvent {
@@ -368,6 +400,14 @@ impl Parser {
                 span_end: end_span,
             })
         }
+    }
+
+    fn assignment_follows(&self) -> bool {
+        let mut offset = 0;
+        while self.peek_at(offset) == Token::Dot && matches!(self.peek_at(offset + 1), Token::Ident(_)) {
+            offset += 2;
+        }
+        self.peek_at(offset) == Token::Eq
     }
 
     fn parse_dotted_ident_rest(&mut self, first: String) -> Result<String, ParseError> {
@@ -605,14 +645,25 @@ impl Parser {
     // ── Expressions ─────────────────────────────────────────
 
     fn parse_call_args(&mut self) -> Result<Vec<Expr>, ParseError> {
-        let mut args = Vec::new();
-        if !self.check(&Token::RParen) {
-            args.push(self.parse_expr()?);
-            while self.eat(&Token::Comma) {
-                args.push(self.parse_expr()?);
+        self.parse_expression_list(&Token::RParen, Self::parse_expr)
+    }
+
+    fn parse_expression_list<T>(
+        &mut self,
+        end: &Token,
+        parse: fn(&mut Self) -> Result<T, ParseError>,
+    ) -> Result<Vec<T>, ParseError> {
+        let mut values = Vec::new();
+        self.skip_newlines_collecting_comments();
+        while !self.check(end) {
+            values.push(parse(self)?);
+            self.skip_newlines_collecting_comments();
+            if !self.eat(&Token::Comma) {
+                break;
             }
+            self.skip_newlines_collecting_comments();
         }
-        Ok(args)
+        Ok(values)
     }
 
     fn parse_expr(&mut self) -> Result<Expr, ParseError> {
@@ -679,29 +730,14 @@ impl Parser {
 
     fn parse_array_expr(&mut self) -> Result<Expr, ParseError> {
         self.expect(&Token::LBracket)?;
-        let mut items = Vec::new();
-        if !self.check(&Token::RBracket) {
-            items.push(self.parse_expr()?);
-            while self.eat(&Token::Comma) {
-                items.push(self.parse_expr()?);
-            }
-        }
+        let items = self.parse_expression_list(&Token::RBracket, Self::parse_expr)?;
         self.expect(&Token::RBracket)?;
         Ok(Expr::Array(items))
     }
 
     fn parse_object_expr(&mut self) -> Result<Expr, ParseError> {
         self.expect(&Token::LBrace)?;
-        let mut props = Vec::new();
-        if !self.check(&Token::RBrace) {
-            props.push(self.parse_obj_prop()?);
-            while self.eat(&Token::Comma) {
-                if self.check(&Token::RBrace) {
-                    break; // trailing comma
-                }
-                props.push(self.parse_obj_prop()?);
-            }
-        }
+        let props = self.parse_expression_list(&Token::RBrace, Self::parse_obj_prop)?;
         self.expect(&Token::RBrace)?;
         Ok(Expr::ObjectLit(props))
     }
@@ -917,6 +953,23 @@ track t() {
             }
             other => panic!("Expected TrackDef, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn test_note_step_dot_and_standalone_dot_are_distinct() {
+        let program = parse("track t() { C4 . D4\n. }").unwrap();
+        let Statement::TrackDef { body, .. } = &program.statements[0] else {
+            panic!("Expected track definition");
+        };
+        assert!(matches!(&body[0], TrackStatement::NoteEvent {
+            pitch, step_duration: Some(DurationExpr::Dots(1)), ..
+        } if pitch == "C4"));
+        assert!(matches!(&body[1], TrackStatement::NoteEvent {
+            pitch, step_duration: None, ..
+        } if pitch == "D4"));
+        assert!(matches!(&body[2], TrackStatement::Rest {
+            duration: DurationExpr::Dots(1), ..
+        }));
     }
 
     #[test]

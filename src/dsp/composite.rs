@@ -62,6 +62,14 @@ impl CompositeInstrument {
     }
 
     /// Trigger a note and return all active voices for that note.
+    pub fn release_seconds(&self) -> f64 {
+        self.children.iter().map(|child| match child {
+            CompositeChild::Oscillator(config) => config.release.unwrap_or(0.3),
+            CompositeChild::Sampler(sampler) => sampler.envelope.as_ref().map_or(0.1, |env| env.release),
+            CompositeChild::Composite(composite) => composite.release_seconds(),
+        }).fold(0.0, f64::max)
+    }
+
     pub fn trigger_note(
         &self,
         midi_note: u8,
@@ -139,12 +147,8 @@ fn trigger_child(
 ) -> Vec<CompositeVoice> {
     match child {
         CompositeChild::Sampler(sampler) => {
-            if let Some(zone) = sampler.find_zone(midi_note) {
-                let voice = SamplerVoice::new(zone, midi_note, velocity, tuning_pitch, engine_sample_rate);
-                vec![CompositeVoice::Sampler(voice)]
-            } else {
-                Vec::new()
-            }
+            sampler.start_voice(midi_note, velocity, tuning_pitch, engine_sample_rate)
+                .map(CompositeVoice::Sampler).into_iter().collect()
         }
         CompositeChild::Oscillator(config) => {
             let mut voice = Voice::with_config(engine_sample_rate, config);
