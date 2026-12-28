@@ -50,12 +50,18 @@ pub struct InstrumentConfig {
     /// High-pass cutoff in Hz.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub highpass: Option<f64>,
-    /// Tremolo frequency in Hz.
+    /// Shared modulation oscillator rate in Hz.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tremolo_rate: Option<f64>,
     /// Tremolo amount, zero to one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tremolo_depth: Option<f64>,
+    /// Peak pitch deviation in cents.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vibrato_depth: Option<f64>,
+    /// Peak low-pass cutoff deviation in octaves.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub filter_motion: Option<f64>,
     /// ADSR envelope attack time in seconds (None = use engine default).
     pub attack: Option<f64>,
     /// ADSR envelope decay time in seconds.
@@ -83,6 +89,8 @@ impl Default for InstrumentConfig {
             highpass: None,
             tremolo_rate: None,
             tremolo_depth: None,
+            vibrato_depth: None,
+            filter_motion: None,
             attack: None,
             decay: None,
             sustain: None,
@@ -557,6 +565,8 @@ fn oscillator(ctx: &CompileCtx, argument: Option<&Expr>) -> Result<InstrumentCon
             "highpass" => config.highpass = Some(value),
             "tremoloRate" => config.tremolo_rate = Some(value),
             "tremoloDepth" => config.tremolo_depth = Some(value),
+            "vibratoDepth" => config.vibrato_depth = Some(value),
+            "filterMotion" => config.filter_motion = Some(value),
             "brightness" => config.brightness = Some(value),
             _ => return Err(format!("Unknown oscillator property '{key}'")),
         }

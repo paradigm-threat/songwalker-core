@@ -247,6 +247,10 @@ enum WasmLoadedChild {
         #[serde(default)]
         tremolo_depth: Option<f64>,
         #[serde(default)]
+        vibrato_depth: Option<f64>,
+        #[serde(default)]
+        filter_motion: Option<f64>,
+        #[serde(default)]
         mixer: Option<f64>,
         #[serde(default)]
         detune: Option<f64>,
@@ -328,6 +332,8 @@ fn build_composite_child(child: &WasmLoadedChild) -> dsp::composite::CompositeCh
             highpass,
             tremolo_rate,
             tremolo_depth,
+            vibrato_depth,
+            filter_motion,
             mixer,
             detune,
             attack,
@@ -342,6 +348,8 @@ fn build_composite_child(child: &WasmLoadedChild) -> dsp::composite::CompositeCh
             highpass: *highpass,
             tremolo_rate: *tremolo_rate,
             tremolo_depth: *tremolo_depth,
+            vibrato_depth: *vibrato_depth,
+            filter_motion: *filter_motion,
             mixer: *mixer,
             detune: *detune,
             attack: *attack,

@@ -177,13 +177,23 @@ Pass an instrument as a track parameter when the same function deliberately play
 different sounds in different calls. Tracks may also inherit settings from their
 caller. A finite score sets one tempo and tuning at beat zero.
 
-**Available waveforms:** `sine`, `square`, `sawtooth`, `triangle` (default)
+Supported waveforms include `sine`, `square`, `sawtooth`, `triangle` (default), and `additive`.
 
 **ADSR envelope options:** `attack`, `decay`, `sustain`, `release` (in seconds/level)
 
 **Other options** include `detune` in cents and `gain` from 0 to 1. `mixer` is a compatibility spelling of `gain`.
 
-String shorthand is also supported: `track.instrument = 'square';`
+An additive oscillator accepts one to sixteen `partials` from 0 to 1, in harmonic order. `brightness` scales the higher harmonics. The same oscillator runs in live playback, seeking, and export.
+
+`tremoloRate` sets the shared modulation rate in Hz (0.01 to 20). `tremoloDepth` controls amplitude (0 to 1). `vibratoDepth` sets peak pitch deviation in cents (0 to 100). `filterMotion` sets peak cutoff deviation in octaves (0 to 2) and requires a `lowpass` cutoff in Hz. All three depths default to zero. Modulation starts at the same phase on each note and resumes from the saved rendering state when you seek.
+
+```songwalker
+const pad = Oscillator({type: 'additive', partials: [1, 0.28, 0.14],
+    gain: 0.12, attack: 1.5, release: 2.3, lowpass: 1200,
+    tremoloRate: 0.4, tremoloDepth: 0.08, vibratoDepth: 12, filterMotion: 0.5});
+```
+
+String shorthand is also supported as `track.instrument = 'square';`.
 
 ## Finite score and playback
 

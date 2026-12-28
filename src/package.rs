@@ -208,10 +208,15 @@ pub(crate) fn validate_instrument(instrument: &InstrumentConfig) -> Result<(), S
         ("highpass", instrument.highpass, 20.0, 20_000.0),
         ("tremoloRate", instrument.tremolo_rate, 0.01, 20.0),
         ("tremoloDepth", instrument.tremolo_depth, 0.0, 1.0),
+        ("vibratoDepth", instrument.vibrato_depth, 0.0, 100.0),
+        ("filterMotion", instrument.filter_motion, 0.0, 2.0),
     ] {
         if value.is_some_and(|value| !(low..=high).contains(&value)) {
             return Err(format!("Oscillator {name} must be in {low}..={high}"));
         }
+    }
+    if instrument.filter_motion.is_some_and(|depth| depth > 0.0) && instrument.lowpass.is_none() {
+        return Err("Oscillator filterMotion requires a lowpass cutoff".into());
     }
     Ok(())
 }
