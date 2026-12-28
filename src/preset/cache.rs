@@ -42,6 +42,11 @@ impl DiskCache {
         Self { base_dir: path }
     }
 
+    /// Keep the cache for verified samples isolated from legacy sample references.
+    pub(super) fn verified_samples(&self) -> Self {
+        Self::with_path(self.base_dir.join("verified-samples-v1"))
+    }
+
     /// Ensure all cache subdirectories exist.
     pub fn ensure_dirs(&self) -> std::io::Result<()> {
         fs::create_dir_all(self.indexes_dir())?;
