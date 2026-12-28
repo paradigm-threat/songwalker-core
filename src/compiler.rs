@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 pub(crate) const MAX_SCORE_EVENTS: usize = 100_000;
 const MAX_TRACK_DEPTH: usize = 32;
@@ -142,11 +142,15 @@ pub struct CursorContext {
     pub cursor_beat: f64,
 }
 
-#[derive(Debug, Clone, Copy, Default, Serialize, PartialEq)]
+#[derive(Debug, Clone, Default, Serialize, PartialEq)]
 pub(crate) struct EditorOrigin {
     pub(crate) placement: Option<usize>,
     pub(crate) instrument: Option<usize>,
     pub(crate) chord_member: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) member_span: Option<[usize; 2]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) alias: Option<String>,
     pub(crate) step: Option<f64>,
     pub(crate) generated: bool,
 }
@@ -155,12 +159,30 @@ pub(crate) struct EditorOrigin {
 pub(crate) struct EditorInstrument {
     key: String,
     name: String,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    hits: BTreeMap<String, DrumHit>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub(crate) struct DrumHit {
+    pub(crate) note: String,
+    pub(crate) midi: u8,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) voice_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct KitBinding {
+    pub(crate) preset: String,
+    pub(crate) voice_id: String,
+    pub(crate) midi: u8,
 }
 
 #[derive(Clone, Default)]
 struct ResolvedInstrument {
     config: InstrumentConfig,
     origin: Option<usize>,
+    binding: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -186,6 +208,7 @@ pub(crate) struct EditorScore {
     pub origins: Vec<EditorOrigin>,
     pub placements: Vec<EditorPlacement>,
     pub instruments: Vec<EditorInstrument>,
+    pub kit_bindings: Vec<KitBinding>,
 }
 
 // ── Compiler ────────────────────────────────────────────────
@@ -194,6 +217,9 @@ pub(crate) struct EditorScore {
 struct CompileCtx {
     /// Default note length in beats (e.g., 1/4 = 0.25).
     default_note_length: f64,
+    explicit_timing: bool,
+    drum_maps: HashMap<String, BTreeMap<String, DrumHit>>,
+    kit_bindings: BTreeSet<KitBinding>,
     /// Song end mode.
     end_mode: EndMode,
     /// Current instrument configuration (default = Triangle).
@@ -236,6 +262,9 @@ impl CompileCtx {
     fn new() -> Self {
         CompileCtx {
             default_note_length: 1.0, // default: 1 beat
+            explicit_timing: false,
+            drum_maps: HashMap::new(),
+            kit_bindings: BTreeSet::new(),
             end_mode: EndMode::Tail,
             current_instrument: ResolvedInstrument::default(),
             cursor: 0.0,
@@ -295,6 +324,22 @@ impl CompileCtx {
             None => self.default_note_length,
         }
     }
+
+    fn resolve_step(&self, step: &Option<DurationExpr>) -> f64 {
+        if self.explicit_timing && step.is_none() { 0.0 } else { self.resolve_duration(step) }
+    }
+
+    fn resolve_note(&self, token: &str, offset: usize) -> Result<(String, Option<String>), String> {
+        if crate::dsp::engine::note_to_midi(token).is_some() {
+            return Ok((token.into(), None));
+        }
+        let hit = self.current_instrument.binding.as_ref()
+            .and_then(|name| self.drum_maps.get(name))
+            .and_then(|map| map.get(token))
+            .ok_or_else(|| format!("Unknown hit '{token}' on the current instrument at byte {offset}"))?;
+        Ok((hit.note.clone(), Some(token.into())))
+    }
+
 }
 
 /// Convert a DurationExpr to a beat count.
@@ -334,12 +379,14 @@ pub(crate) fn compile_for_editor(program: &Program) -> Result<EditorScore, Strin
 }
 
 fn compile_internal(program: &Program, editor: bool) -> Result<EditorScore, String> {
+    program.validate_timing()?;
     let libraries = crate::libraries::declarations(program)?;
     let mut ctx = CompileCtx::new();
+    ctx.explicit_timing = program.explicit_timing();
     ctx.placements = editor.then(Vec::new);
     if editor {
         ctx.current_instrument.origin = Some(0);
-        ctx.instruments.push(EditorInstrument { key: "default".into(), name: "Default instrument".into() });
+        ctx.instruments.push(EditorInstrument { key: "default".into(), name: "Default instrument".into(), hits: BTreeMap::new() });
     }
     let mut definitions = HashSet::new();
 
@@ -380,7 +427,7 @@ fn compile_internal(program: &Program, editor: bool) -> Result<EditorScore, Stri
         end_mode: ctx.end_mode,
     };
     crate::package::validate_score(&score)?;
-    Ok(EditorScore { score, libraries, cursor_beat: ctx.cursor, origins, placements: ctx.placements.unwrap_or_default(), instruments: ctx.instruments })
+    Ok(EditorScore { score, libraries, cursor_beat: ctx.cursor, origins, placements: ctx.placements.unwrap_or_default(), instruments: ctx.instruments, kit_bindings: ctx.kit_bindings.into_iter().collect() })
 }
 
 /// Compatibility entry point for the editor. Editor and playback validate identically.
@@ -487,8 +534,9 @@ fn bind_instrument(
             .cloned().ok_or_else(|| format!("Unknown instrument '{name}'"));
     }
     let config = evaluate_instrument_expr(ctx, expr)?;
+    let (mut key, binding) = identification();
     let origin = ctx.placements.is_some().then(|| {
-        let (mut key, name) = identification();
+        let name = binding.clone();
         if name.is_none() {
             let scope = ctx.current_track_name.as_deref().unwrap_or("$song");
             key = ctx.instrument_sites.entry(key).or_insert_with(|| {
@@ -501,11 +549,11 @@ fn bind_instrument(
         *ctx.instrument_ids.entry(key.clone()).or_insert_with(|| {
             let id = ctx.instruments.len();
             let name = name.or_else(|| config.preset_ref.clone()).unwrap_or_else(|| config.waveform.clone());
-            ctx.instruments.push(EditorInstrument { key, name });
+            ctx.instruments.push(EditorInstrument { key, name, hits: BTreeMap::new() });
             id
         })
     });
-    Ok(ResolvedInstrument { config, origin })
+    Ok(ResolvedInstrument { config, origin, binding })
 }
 
 fn evaluate_instrument_expr(ctx: &CompileCtx, expr: &Expr) -> Result<InstrumentConfig, String> {
@@ -543,9 +591,70 @@ fn evaluate_instrument_expr(ctx: &CompileCtx, expr: &Expr) -> Result<InstrumentC
     }
 }
 
+fn set_drum_map(ctx: &mut CompileCtx, instrument: &str, value: &Expr) -> Result<(), String> {
+    let binding = ctx.consts.get(instrument)
+        .ok_or_else(|| format!("Declare instrument '{instrument}' before its note map"))?;
+    let name = binding.binding.as_ref().ok_or("A note map needs a named instrument")?;
+    let Expr::ObjectLit(entries) = value else {
+        return Err("An instrument note map needs an object of aliases".into());
+    };
+    if entries.len() > 128 || ctx.drum_maps.contains_key(name) {
+        return Err(format!("Instrument '{instrument}' needs one note map with at most 128 aliases"));
+    }
+    let mut map = BTreeMap::new();
+    let mut voice_keys = HashMap::new();
+    for (alias, descriptor) in entries {
+        let identifier = alias.starts_with(|c: char| c.is_ascii_lowercase())
+            && alias.bytes().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'_');
+        if !identifier || alias.len() > 48 || matches!(alias.as_str(), "track" | "const" | "for" | "rest" | "when")
+            || crate::dsp::engine::note_to_midi(alias).is_some() || map.contains_key(alias) {
+            return Err(format!("Invalid or duplicate hit alias '{alias}'"));
+        }
+        let (note, voice_id) = match descriptor {
+            Expr::StringLit(note) => (note, None),
+            Expr::ObjectLit(fields) => {
+                let [(_, _), (_, _)] = fields.as_slice() else {
+                    return Err(format!("Hit '{alias}' needs exactly voiceId and note"));
+                };
+                let field = |name| fields.iter().find_map(|(key, value)| match value {
+                    Expr::StringLit(value) if key == name => Some(value),
+                    _ => None,
+                });
+                (field("note").ok_or_else(|| format!("Hit '{alias}' needs a quoted note"))?,
+                    Some(field("voiceId").ok_or_else(|| format!("Hit '{alias}' needs a quoted voiceId"))?.clone()))
+            }
+            _ => return Err(format!("Hit '{alias}' needs a pitch or a voiceId and pitch")),
+        };
+        let midi = crate::dsp::engine::note_to_midi(note).and_then(|n| u8::try_from(n).ok())
+            .filter(|n| *n <= 127).ok_or_else(|| format!("Invalid MIDI pitch '{note}' for hit '{alias}'"))?;
+        if let Some(voice_id) = &voice_id {
+            if voice_id.is_empty() || voice_id.len() > 96 ||
+                !voice_id.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'_' | b'-')) {
+                return Err(format!("Invalid voiceId '{voice_id}' for hit '{alias}'"));
+            }
+            if voice_keys.insert(voice_id.clone(), midi).is_some_and(|previous| previous != midi) {
+                return Err(format!("Voice '{voice_id}' must use one MIDI trigger"));
+            }
+            let preset = binding.config.preset_ref.as_ref()
+                .ok_or_else(|| format!("Voice '{voice_id}' requires a kit preset"))?;
+            ctx.kit_bindings.insert(KitBinding { preset: preset.clone(), voice_id: voice_id.clone(), midi });
+        }
+        map.insert(alias.clone(), DrumHit { note: note.clone(), midi, voice_id });
+    }
+    if let Some(index) = binding.origin {
+        ctx.instruments[index].hits = map.clone();
+    }
+    ctx.drum_maps.insert(name.clone(), map);
+    Ok(())
+}
+
 /// Handle an assignment statement (works for both top-level and track body).
 fn compile_assignment(ctx: &mut CompileCtx, target: &str, value: &Expr, start: usize) -> Result<(), String> {
     match target {
+        "song.timing" if ctx.explicit_timing && ctx.current_track_name.is_none() => {},
+        target if ctx.explicit_timing && ctx.current_track_name.is_none() && target.ends_with(".noteNames") => {
+            return set_drum_map(ctx, target.strip_suffix(".noteNames").unwrap(), value);
+        }
         "track.beatsPerMinute" | "track.tuningPitch" | "track.a4Frequency"
         | "song.roomMix" | "song.delayMix" | "song.chorusMix" | "song.compressorThreshold" => {
             let value =
@@ -777,12 +886,13 @@ fn compile_track_statement(ctx: &mut CompileCtx, stmt: &TrackStatement) -> Resul
         } => {
             let vel = velocity.unwrap_or(100.0);
             let audible = ctx.resolve_duration(audible_duration);
-            let step = ctx.resolve_duration(step_duration);
+            let step = ctx.resolve_step(step_duration);
+            let (pitch, alias) = ctx.resolve_note(pitch, *span_start)?;
             valid_duration(audible)?;
             valid_duration(step)?;
 
             ctx.emit(EventKind::Note {
-                pitch: pitch.clone(),
+                pitch,
                 velocity: vel,
                 gate: audible,
                 instrument: ctx.current_instrument.config.clone(),
@@ -791,6 +901,7 @@ fn compile_track_statement(ctx: &mut CompileCtx, stmt: &TrackStatement) -> Resul
             })?;
             if let Some(event) = ctx.events.last_mut() {
                 event.origin.step = Some(step);
+                event.origin.alias = alias;
             }
             ctx.cursor += step;
             Ok(())
@@ -816,18 +927,22 @@ fn compile_track_statement(ctx: &mut CompileCtx, stmt: &TrackStatement) -> Resul
                     .unwrap_or(ctx.default_note_length);
 
                 valid_duration(note_dur)?;
+                let (pitch, alias) = ctx.resolve_note(&note.pitch, note.span_start)?;
                 ctx.emit(EventKind::Note {
-                    pitch: note.pitch.clone(),
+                    pitch,
                     velocity: note.velocity.or(*velocity).unwrap_or(100.0),
                     gate: note_dur,
                     instrument: ctx.current_instrument.config.clone(),
                     source_start: *span_start,
                     source_end: *span_end,
                 })?;
-                ctx.events.last_mut().unwrap().origin.chord_member = Some(member);
+                let origin = &mut ctx.events.last_mut().unwrap().origin;
+                origin.chord_member = Some(member);
+                origin.member_span = Some([note.span_start, note.span_end]);
+                origin.alias = alias;
             }
 
-            let step = ctx.resolve_duration(step_duration);
+            let step = ctx.resolve_step(step_duration);
             valid_duration(step)?;
             ctx.cursor += step;
             Ok(())

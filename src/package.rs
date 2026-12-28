@@ -19,6 +19,8 @@ pub struct SongPackage {
     presets: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     libraries: Vec<crate::libraries::SampleLibrary>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    kit_bindings: Vec<crate::compiler::KitBinding>,
     score: EventList,
 }
 
@@ -27,17 +29,19 @@ impl SongPackage {
     pub fn compile(source: &str) -> Result<Self, String> {
         let program = crate::parse(source).map_err(|error| error.to_string())?;
         let compiled = compiler::compile_for_package(&program)?;
-        Self::from_compiled(compiled.score, compiled.libraries)
+        Self::from_compiled(compiled.score, compiled.libraries, compiled.kit_bindings)
     }
 
     pub(crate) fn from_compiled(
         score: EventList,
         libraries: Vec<crate::libraries::SampleLibrary>,
+        kit_bindings: Vec<crate::compiler::KitBinding>,
     ) -> Result<Self, String> {
         let package = Self {
             format: FORMAT.into(),
             presets: preset_names(&score),
             libraries,
+            kit_bindings,
             score,
         };
         package.validate()?;
@@ -78,6 +82,10 @@ impl SongPackage {
         &self.libraries
     }
 
+    pub(crate) fn kit_bindings(&self) -> &[crate::compiler::KitBinding] {
+        &self.kit_bindings
+    }
+
     pub fn required_presets(&self) -> &[String] {
         &self.presets
     }
@@ -93,6 +101,10 @@ impl SongPackage {
         validate_score(&self.score)?;
         if self.presets != preset_names(&self.score) {
             return Err("Preset manifest does not match the score".into());
+        }
+        if self.kit_bindings.iter().any(|binding| binding.midi > 127
+            || binding.voice_id.is_empty() || binding.voice_id.len() > 96 || !self.presets.contains(&binding.preset)) {
+            return Err("Invalid kit voice binding in the score package".into());
         }
         Ok(())
     }

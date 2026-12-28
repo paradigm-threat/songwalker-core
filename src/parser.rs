@@ -6,11 +6,12 @@ pub struct Parser {
     tokens: Vec<Spanned>,
     pos: usize,
     legacy_rests: bool,
+    explicit_timing: bool,
 }
 
 impl Parser {
     pub fn new(tokens: Vec<Spanned>) -> Self {
-        Parser { tokens, pos: 0, legacy_rests: false }
+        Parser { tokens, pos: 0, legacy_rests: false, explicit_timing: false }
     }
 
     pub(crate) fn with_legacy_rests(mut self, enabled: bool) -> Self {
@@ -158,7 +159,13 @@ impl Parser {
             if self.is_at_end() {
                 break;
             }
-            statements.push(self.parse_statement()?);
+            let statement = self.parse_statement()?;
+            if statements.iter().all(|statement| matches!(statement, Statement::Comment(_))) {
+                self.explicit_timing = matches!(&statement,
+                    Statement::Assignment { target, value: Expr::StringLit(value), .. }
+                        if target == "song.timing" && value == "explicit");
+            }
+            statements.push(statement);
             self.skip_terminator();
         }
         Ok(Program { statements })
@@ -489,7 +496,7 @@ impl Parser {
             })
         } else {
             // Note event: pitch was `name`, parse optional step duration
-            if crate::dsp::engine::note_to_midi(&name).is_none() {
+            if !self.explicit_timing && crate::dsp::engine::note_to_midi(&name).is_none() {
                 return Err(ParseError::UnexpectedToken {
                     expected: "a note pitch such as C4 or a track call".into(),
                     span: crate::token::Span { start: start_span, end: start_span + name.len() },
@@ -567,11 +574,19 @@ impl Parser {
         let start_span = self.span().start;
         self.expect(&Token::LBracket)?;
         let mut notes = Vec::new();
-        if !self.check(&Token::RBracket) {
+        self.skip_newlines();
+        while !self.check(&Token::RBracket) {
             notes.push(self.parse_chord_note()?);
-            while self.eat(&Token::Comma) {
+            self.skip_newlines();
+            if self.eat(&Token::Comma) {
                 self.skip_newlines();
-                notes.push(self.parse_chord_note()?);
+                if self.check(&Token::RBracket) {
+                    return Err(ParseError::UnexpectedToken {
+                        expected: "a chord note after the comma".into(),
+                        found: self.peek(),
+                        span: self.span(),
+                    });
+                }
             }
         }
         self.expect(&Token::RBracket)?;
@@ -592,12 +607,15 @@ impl Parser {
     }
 
     fn parse_chord_note(&mut self) -> Result<ChordNote, ParseError> {
+        let span_start = self.span().start;
         let pitch = self.expect_ident()?;
         let (velocity, audible_duration) = self.parse_modifiers()?;
         Ok(ChordNote {
             pitch,
             velocity,
             audible_duration,
+            span_start,
+            span_end: self.tokens[self.pos - 1].span.end,
         })
     }
 

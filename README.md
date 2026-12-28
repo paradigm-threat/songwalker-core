@@ -13,6 +13,7 @@ The compiler and audio engine are written in Rust, compiled to WebAssembly for t
 ## Quick Example
 
 ```
+song.timing = "explicit";
 const synth = Oscillator({type: 'triangle'});
 track.beatsPerMinute = 140;
 
@@ -35,6 +36,12 @@ track melody() {
     4
 }
 ```
+
+## Simultaneous voices and kits
+
+In an explicit-timing song, adjacent notes play at the current position. Spaces and line breaks can separate them. Write a duration on its own to advance. The @ modifier controls audible length. A chord such as [C4 E4 G4]@1 sets a shared length, and individual members can override it. Existing unmarked songs retain their implicit advance.
+
+A playable track can be a reusable chord, lead, or drum pattern. Give kits stable voice IDs and keep the songwriter’s aliases in the source. For example, kit.noteNames = { k: { voiceId: "kick", note: "C2" } } maps k to the kit’s kick trigger. A legacy key map can use k: "C2". Use a pinned library revision for published projects. Importing a kit’s suggestions writes the mapping into the song.
 
 ## Features
 

@@ -60,8 +60,63 @@ fn collect_rests(source: &str, body: &[TrackStatement], spans: &mut Vec<(usize, 
     }
 }
 
+/// Preserve the former duration-relative step as an explicit wait.
+pub fn convert_timing(source: &str) -> Result<String, String> {
+    let source = migrate_source(source)?;
+    let program = crate::parse(&source).map_err(|error| error.to_string())?;
+    program.validate_timing()?;
+    if program.explicit_timing() {
+        return Ok(source);
+    }
+    let mut ends = Vec::new();
+    for statement in &program.statements {
+        if let Statement::TrackDef { body, .. } = statement {
+            collect_implicit_steps(body, &mut ends);
+        }
+    }
+    let mut output = String::from("song.timing = \"explicit\";\n");
+    let mut cursor = 0;
+    for end in ends {
+        output.push_str(&source[cursor..end]);
+        output.push_str(" .");
+        cursor = end;
+    }
+    output.push_str(&source[cursor..]);
+    crate::parse(&output).map_err(|error| error.to_string())?;
+    Ok(output)
+}
+
+fn collect_implicit_steps(body: &[TrackStatement], ends: &mut Vec<usize>) {
+    for statement in body {
+        match statement {
+            TrackStatement::NoteEvent { step_duration: None, span_end, .. }
+            | TrackStatement::Chord { step_duration: None, span_end, .. } => ends.push(*span_end),
+            TrackStatement::ForLoop { body, .. } => collect_implicit_steps(body, ends),
+            _ => {}
+        }
+    }
+}
+
+#[wasm_bindgen]
+pub fn convert_song_timing(source: &str) -> Result<String, JsValue> {
+    convert_timing(source).map_err(|error| JsValue::from_str(&error))
+}
+
+#[wasm_bindgen]
+pub fn convert_archive_timing(bytes: Vec<u8>) -> Result<Vec<u8>, JsValue> {
+    let converted = rewrite_archive(bytes, convert_timing).map_err(|error| JsValue::from_str(&error))?;
+    let archive = Archive::open(converted.clone()).map_err(|error| JsValue::from_str(&error))?;
+    let source = archive.playback_source(None).map_err(|error| JsValue::from_str(&error))?;
+    crate::package::SongPackage::compile(&source).map_err(|error| JsValue::from_str(&error))?;
+    Ok(converted)
+}
+
 /// Convert every Songwalker source in an archive and preserve its embedded assets and links.
 pub fn migrate_archive(bytes: Vec<u8>) -> Result<Vec<u8>, String> {
+    rewrite_archive(bytes, migrate_source)
+}
+
+fn rewrite_archive(bytes: Vec<u8>, convert: fn(&str) -> Result<String, String>) -> Result<Vec<u8>, String> {
     let archive = Archive::open(bytes)?;
     let mut builder = Builder::new(archive.manifest().entry.clone());
     for file in &archive.manifest().files {
@@ -69,7 +124,7 @@ pub fn migrate_archive(bytes: Vec<u8>) -> Result<Vec<u8>, String> {
             Storage::Embedded { .. } => {
                 let bytes = if file.reference.is_none() && file.path.ends_with(".sw") {
                     let source = archive.source(&file.path)?;
-                    migrate_source(&source)
+                    convert(&source)
                         .map_err(|error| format!("{}: {error}", file.path))?
                         .into_bytes()
                 } else {
