@@ -716,6 +716,10 @@ impl AudioEngine {
             .insert(name, Arc::new(RegisteredPreset::Composite(composite)));
     }
 
+    pub(crate) fn has_preset(&self, name: &str) -> bool {
+        self.preset_registry.contains_key(name)
+    }
+
     /// Render an entire EventList to mono f64 samples.
     pub fn render(&self, event_list: &EventList) -> Vec<f64> {
         let mut cursor = self.render_cursor(event_list);

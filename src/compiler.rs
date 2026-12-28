@@ -427,6 +427,7 @@ fn compile_statement(ctx: &mut CompileCtx, stmt: &Statement) -> Result<(), Strin
             Ok(())
         }
         Statement::Assignment { target, value, span_start, .. } => compile_assignment(ctx, target, value, *span_start),
+        Statement::When { .. } => Err("State callbacks require a Songwalker realtime session".into()),
         Statement::Comment(_) => Ok(()),
     }
 }

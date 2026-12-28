@@ -41,8 +41,46 @@ pub enum Statement {
         span_start: usize,
         span_end: usize,
     },
+    When {
+        rule: WhenRule,
+        span_start: usize,
+        span_end: usize,
+    },
     /// `// text`
     Comment(String),
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WhenRule {
+    pub condition: WhenCondition,
+    pub action: WhenAction,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum WhenCondition {
+    Equals { key: String, value: WhenValue },
+    Changed { key: String },
+    In { key: String, values: Vec<WhenValue> },
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum StateValue {
+    Number(f64),
+    Text(String),
+    Bool(bool),
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum WhenValue {
+    Literal(StateValue),
+    StateKey(String),
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum WhenAction {
+    PlaySong(WhenValue),
+    Continue,
 }
 
 /// A statement inside a track body.
@@ -160,7 +198,8 @@ impl Statement {
             Statement::TrackDef { span_start, span_end, .. }
             | Statement::TrackCall { span_start, span_end, .. }
             | Statement::ConstDecl { span_start, span_end, .. }
-            | Statement::Assignment { span_start, span_end, .. } => (*span_start, *span_end),
+            | Statement::Assignment { span_start, span_end, .. }
+            | Statement::When { span_start, span_end, .. } => (*span_start, *span_end),
             Statement::Comment(_) => (usize::MAX, usize::MAX),
         }
     }
