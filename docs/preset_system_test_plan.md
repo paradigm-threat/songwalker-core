@@ -1157,124 +1157,28 @@ const lead = Composite({
 
 Create a set of sample `.sw` songs that load on the front page to demonstrate different preset types and serve as integration tests. Each song should be short (8–32 bars), musically interesting, and exercise a specific preset category.
 
-### 9.2 Planned Songs
+### 9.2 Published Examples
 
-#### Song 1: "Piano Ballad" (Piano + Reverb)
-```javascript
-const piano = loadPreset("FluidR3_GM/Acoustic Grand Piano")
-const reverb = loadPreset("Reverb")
-track.beatsPerMinute = 72;
-track.tuningPitch = 440;
+Use the editor's example sources as the integration fixtures. Each sound is a named
+song-level constant, and each playable track assigns its instrument before its notes.
 
-melody(piano); chords(piano); 
-
-track melody(inst) {
-    track.instrument = inst;
-    track.effects = [reverb];
-    track.duration = 1/4;
-    // Simple melodic line: C major scale passages, arpeggios
-    E4 /2  G4 /2  A4 /2  G4 /2
-    C5 /1
-    // ... 16-32 bars
-}
-
-track chords(inst) {
-    track.instrument = inst;
-    track.duration = 1;
-    // Whole-note chords
-    [C3, E3, G3] /1
-    [F3, A3, C4] /1
-    // ...
-}
-```
-**Tests:** Sampler preset loading, multi-zone key splits, reverb effect, polyphony.
-
-#### Song 2: "Rock Beat" (Drum Kit + Bass + Guitar)
-```javascript
-const drums = loadPreset("FluidR3_GM/Standard")
-const bass = loadPreset("FluidR3_GM/Fingered Bass")
-const guitar = loadPreset("FluidR3_GM/Overdriven Guitar")
-track.beatsPerMinute = 120;
-
-beat(drums); bassline(bass); riff(guitar);
-
-track beat(kit) {
-    track.instrument = kit;
-    track.velocityDivisor = 8;
-    // Standard rock pattern
-    abd     chh     /2
-    chh     as      /2
-    abd     chh     /2
-    chh     as      /2
-    // ... 16 bars
-}
-
-track bassline(inst) {
-    track.instrument = inst;
-    track.duration = 1/4;
-    E2 /2  E2 /4  G2 /4
-    A2 /2  A2 /4  B2 /4
-    // ...
-}
-```
-**Tests:** Drum kit composite preset (percussion tags), bass (melodic tag), multi-track playback, concurrent preset loading.
-
-#### Song 3: "Synth Waves" (Oscillator Presets)
-```javascript
-const lead = Oscillator({ type: 'sawtooth', attack: 0.05, release: 0.3 })
-const pad = Oscillator({ type: 'triangle', mixer: 0.3, attack: 0.5, release: 1.0 })
-const sub = Oscillator({ type: 'sine', mixer: 0.5 })
-track.beatsPerMinute = 128;
-
-synth_lead(lead); synth_pad(pad); sub_bass(sub);
-
-track synth_lead(inst) {
-    track.instrument = inst;
-    track.duration = 1/8;
-    C4 D4 Eb4 F4 G4 F4 Eb4 D4
-    // ... arpeggiated patterns
-}
-```
-**Tests:** Oscillator presets (no samples), multiple waveforms, envelope parameters, layering.
-
-#### Song 4: "432 Hz Meditation" (Alternate Tuning)
-```javascript
-const pad = Oscillator({ type: 'sine', attack: 1.0, sustain: 0.8, release: 2.0 })
-const bowl = loadPreset("FluidR3_GM/Pad 2 (warm)")
-track.beatsPerMinute = 60;
-track.tuningPitch = 432;
-
-drone(pad); texture(bowl);
-```
-**Tests:** Non-standard tuning (432 Hz), long envelopes, sampler + oscillator pitch consistency under alternate tuning.
-
-#### Song 5: "Composite Demo" (Layered/Chain Presets)
-```javascript
-const piano = loadPreset("FluidR3_GM/Acoustic Grand Piano")
-const strings = loadPreset("FluidR3_GM/String Ensemble 1")
-const reverb = loadPreset("Reverb")
-const delay = loadPreset("Delay")
-
-const layered = Composite({
-  mode: 'layer',
-  children: [piano, strings],
-  effects: [reverb, delay]
-});
-
-track.beatsPerMinute = 90;
-main(layered);
-```
-**Tests:** Composite preset (layer mode), effects chain, multiple sampler presets loaded concurrently, voice management.
+| Song | Coverage |
+| --- | --- |
+| [Piano Ballad](https://gitlab.com/clevertree/songwalker-web/-/blob/main/public/songs/piano-ballad.sw) | Piano sampler and two tracks sharing a preset |
+| [Rock Beat](https://gitlab.com/clevertree/songwalker-web/-/blob/main/public/songs/rock-beat.sw) | Drum kit, bass, guitar, and parallel playback |
+| [Synth Waves](https://gitlab.com/clevertree/songwalker-web/-/blob/main/public/songs/synth-waves.sw) | Oscillator waveforms and envelopes |
+| [432 Hz Meditation](https://gitlab.com/clevertree/songwalker-web/-/blob/main/public/songs/432hz-meditation.sw) | Alternate tuning and long envelopes |
+| [Composite Demo](https://gitlab.com/clevertree/songwalker-web/-/blob/main/src/examples/composite-demo.sw) | Layered choir preset and oscillator counterpoint |
 
 ### 9.3 Test Cases: Sample Songs
 
 | ID | Test | Expected |
 |----|------|----------|
 | SS-1 | "Piano Ballad" loads and plays without errors | All presets load, notes sound at correct pitch |
-| SS-2 | "Rock Beat" drum kit plays correct percussion sounds | `abd`=kick, `chh`=closed hihat, `as`=snare |
+| SS-2 | "Rock Beat" drum kit plays correct percussion sounds | `C2` kick, `F#2` closed hi-hat, `D2` snare |
 | SS-3 | "Synth Waves" oscillators produce correct waveforms | Sawtooth/triangle/sine distinguishable |
 | SS-4 | "432 Hz Meditation" tunes all notes to 432 reference | A4 measures at 432 Hz, not 440 Hz |
-| SS-5 | "Composite Demo" layers piano + strings | Both audible simultaneously at correct mix |
+| SS-5 | "Composite Demo" plays the layered choir preset | Choir and counterpoint are both audible at the intended mix |
 | SS-6 | Front page loads song list, user can select and play | Song selector UI works, playback starts within 2s |
 | SS-7 | Each song prefetches all presets before playback | No audible gaps from late-loading presets |
 | SS-8 | Songs render correctly via CLI offline renderer | WAV output matches web playback |

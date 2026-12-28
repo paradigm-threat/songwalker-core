@@ -16,10 +16,10 @@ The compiler and audio engine are written in Rust, compiled to WebAssembly for t
 const synth = Oscillator({type: 'triangle'});
 track.beatsPerMinute = 140;
 
-melody(synth);
+melody();
 
-track melody(inst) {
-    track.instrument = inst;
+track melody() {
+    track.instrument = synth;
     track.noteLength = 1/4;
 
     C4 /4
@@ -40,7 +40,7 @@ track melody(inst) {
 
 - **Minimalist notation** — `C4 /4` plays middle C for a quarter beat
 - **Instruments** — built-in oscillator presets with ADSR envelopes
-- **Independent tracks** — reusable phrases that receive instruments via parameters
+- **Independent tracks** use named instruments assigned inside each track and can run in parallel.
 - **Control flow** — bounded integer loops, numeric constants, and nested track calls
 - **Modifiers** — velocity (`*90`), audible duration (`@1/4`), rests (standalone numbers)
 - **Chords** — simultaneous notes in one step
@@ -127,43 +127,48 @@ web editor or `songwalker_cli migrate-rests old.sw converted.sw` before playing.
 The same command accepts an old and new `.swa` path for a Songwalker archive.
 
 ### Tracks
-```
-track name(params) {
-    // notes, rests, loops, track calls
-}
-name();     // call the track
-```
+
+Call a track by name to schedule a part. Calls on the same beat can play together.
 
 ### Variables
+
+Declare shared values once at song level. For example, one envelope setting can be reused across instruments.
+
 ```
-track.beatsPerMinute = 140;
-track.noteLength = 1/4;
 const swell = 4;
 const synth = Oscillator({type: 'square', attack: swell, release: 6, gain: 0.35});
 ```
 
 ### Instruments
 
-Instruments are created with `Oscillator({...})` and passed to tracks via parameters.
-Tracks inherit the instrument and default note length and can override them locally. A finite score has one tempo and tuning at beat zero. Best practice is to pass instruments as parameters for reusable, portable tracks.
+Declare each sound as a song-level `const` with `Oscillator({...})` or
+`loadPreset("Library/Instrument")`. Assign that name with `track.instrument`
+at the start of each track that plays it. Keeping the assignment next to the notes
+makes the sound explicit in Code and gives Tracker a named instrument column.
 
 ```
 const lead = Oscillator({type: 'sawtooth', attack: 0.01, release: 0.4});
 const bass = Oscillator({type: 'square', sustain: 0.8});
+track.beatsPerMinute = 140;
 
-melody(lead);
-bassline(bass);
+melody();
+bassline();
 
-track melody(inst) {
-    track.instrument = inst;
+track melody() {
+    track.instrument = lead;
+    track.noteLength = 1/4;
     C4 /4  E4 /4  G4 /4
 }
 
-track bassline(inst) {
-    track.instrument = inst;
+track bassline() {
+    track.instrument = bass;
     C2 /2  G2 /2
 }
 ```
+
+Pass an instrument as a track parameter when the same function deliberately plays
+different sounds in different calls. Tracks may also inherit settings from their
+caller. A finite score sets one tempo and tuning at beat zero.
 
 **Available waveforms:** `sine`, `square`, `sawtooth`, `triangle` (default)
 
