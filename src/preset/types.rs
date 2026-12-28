@@ -126,6 +126,18 @@ pub enum PresetNode {
 pub struct OscillatorConfig {
     /// Waveform type.
     pub waveform: WaveformType,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub partials: Option<Vec<f64>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub brightness: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lowpass: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub highpass: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tremolo_rate: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tremolo_depth: Option<f64>,
     /// Detune in cents.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detune: Option<f64>,
@@ -144,6 +156,7 @@ pub enum WaveformType {
     Square,
     Sawtooth,
     Triangle,
+    Additive,
     Custom,
 }
 
@@ -622,6 +635,12 @@ mod tests {
             graph: PresetNode::Oscillator {
                 config: OscillatorConfig {
                     waveform: WaveformType::Triangle,
+                    partials: None,
+                    brightness: None,
+                    lowpass: None,
+                    highpass: None,
+                    tremolo_rate: None,
+                    tremolo_depth: None,
                     detune: None,
                     envelope: Some(ADSRConfig {
                         attack: 0.01,
@@ -733,6 +752,12 @@ mod tests {
                     PresetNode::Oscillator {
                         config: OscillatorConfig {
                             waveform: WaveformType::Sine,
+                            partials: None,
+                            brightness: None,
+                            lowpass: None,
+                            highpass: None,
+                            tremolo_rate: None,
+                            tremolo_depth: None,
                             detune: None,
                             envelope: None,
                             mixer: Some(0.5),
@@ -741,6 +766,12 @@ mod tests {
                     PresetNode::Oscillator {
                         config: OscillatorConfig {
                             waveform: WaveformType::Triangle,
+                            partials: None,
+                            brightness: None,
+                            lowpass: None,
+                            highpass: None,
+                            tremolo_rate: None,
+                            tremolo_depth: None,
                             detune: Some(7.0),
                             envelope: None,
                             mixer: Some(0.3),

@@ -4,7 +4,7 @@ use serde::Serialize;
 use wasm_bindgen::prelude::*;
 
 use crate::{
-    ast::DurationExpr,
+    ast::{DurationExpr, Program, Statement, TrackStatement},
     compiler::{EditorOrigin, EditorScore, Event, EventKind},
     dsp::engine::note_to_midi,
     parser::Parser,
@@ -65,6 +65,100 @@ struct Previous {
     joins_current: bool,
 }
 
+struct ExplicitMove {
+    range: SourceRange,
+    before: f64,
+    after: f64,
+    neighbors: Vec<String>,
+    suffix: String,
+}
+
+impl ExplicitMove {
+    fn prepare(source: &str, program: &Program, selected: &SourceNote<'_>, pitch: (usize, usize)) -> Option<Self> {
+        fn find(body: &[TrackStatement], byte: usize) -> Option<(&[TrackStatement], usize)> {
+            for (index, statement) in body.iter().enumerate() {
+                match statement {
+                    TrackStatement::NoteEvent { span_start, .. } if *span_start == byte => return Some((body, index)),
+                    TrackStatement::ForLoop { body, .. } => {
+                        if let Some(result) = find(body, byte) { return Some(result); }
+                    }
+                    _ => {}
+                }
+            }
+            None
+        }
+        fn advances(step: &Option<DurationExpr>) -> bool {
+            step.as_ref().is_some_and(|step| *step != DurationExpr::Beats(0.0))
+        }
+        fn simultaneous(statement: &TrackStatement) -> bool {
+            matches!(statement,
+                TrackStatement::NoteEvent { step_duration, .. } | TrackStatement::Chord { step_duration, .. }
+                    if !advances(step_duration))
+        }
+        fn wait(statement: &TrackStatement) -> Option<f64> {
+            match statement {
+                TrackStatement::Rest { duration, .. } => absolute_duration(duration.clone()).filter(|wait| *wait > 0.0),
+                _ => None,
+            }
+        }
+        let (body, index) = program.statements.iter().find_map(|statement| match statement {
+            Statement::TrackDef { body, .. } => find(body, selected.start),
+            _ => None,
+        })?;
+        if !simultaneous(body.get(index)?) {
+            return None;
+        }
+        let mut first = index;
+        let mut last = index;
+        while first > 0 && simultaneous(&body[first - 1]) { first -= 1; }
+        while last + 1 < body.len() && simultaneous(&body[last + 1]) { last += 1; }
+        let mut start = body[first].span().0;
+        let mut end = body[last].span().1;
+        let before = first.checked_sub(1).and_then(|i| wait(&body[i]).map(|beats| (i, beats)));
+        let after = body.get(last + 1).and_then(wait);
+        if let Some((i, _)) = before { start = body[i].span().0; }
+        if after.is_some() { end = body[last + 1].span().1; }
+        if before.is_none() && after.is_none() { return None; }
+        let neighbors = (first..=last).filter(|i| *i != index).map(|i| {
+            let (start, end) = body[i].span();
+            source[start..end].to_owned()
+        }).collect();
+        Some(Self {
+            range: SourceRange::from_bytes(source, start, end),
+            before: before.map_or(0.0, |(_, beats)| beats),
+            after: after.unwrap_or(0.0),
+            neighbors,
+            suffix: source[pitch.1..selected.end].to_owned(),
+        })
+    }
+
+    fn patch(&self, delta: f64, pitch: &str) -> (Edit, usize) {
+        fn wait(lines: &mut Vec<String>, beats: f64) {
+            if beats > 0.0000005 { lines.push(beat_text(beats)); }
+        }
+        let mut lines = Vec::new();
+        let note = pitch.to_owned() + &self.suffix;
+        let note_line;
+        if delta < 0.0 {
+            wait(&mut lines, self.before + delta);
+            note_line = lines.len();
+            lines.push(note);
+            wait(&mut lines, -delta);
+            lines.extend(self.neighbors.iter().cloned());
+            wait(&mut lines, self.after);
+        } else {
+            wait(&mut lines, self.before);
+            lines.extend(self.neighbors.iter().cloned());
+            wait(&mut lines, delta);
+            note_line = lines.len();
+            lines.push(note);
+            wait(&mut lines, self.after - delta);
+        }
+        let offset = self.range.start + lines[..note_line].iter().map(|line| line.encode_utf16().count() + 5).sum::<usize>();
+        (self.range.replace(lines.join("\n    ")), offset)
+    }
+}
+
 /// The validated document calculates source ranges once. A drag then asks for small patches only.
 #[wasm_bindgen]
 pub struct NoteMove {
@@ -73,6 +167,7 @@ pub struct NoteMove {
     beat: f64,
     pitch_range: SourceRange,
     timing: Option<Timing>,
+    explicit: Option<ExplicitMove>,
     previous: Option<Previous>,
 }
 
@@ -108,6 +203,7 @@ impl NoteMove {
 impl NoteMove {
     pub(crate) fn prepare(
         source: &str,
+        program: &Program,
         output: &EditorScore,
         index: usize,
     ) -> Result<Self, &'static str> {
@@ -116,7 +212,7 @@ impl NoteMove {
             .events
             .get(index)
             .zip(output.origins.get(index))
-            .and_then(|(event, origin)| SourceNote::read(event, *origin))
+            .and_then(|(event, origin)| SourceNote::read(event, origin.clone()))
             .ok_or("Select a note to move.")?;
         if selected.origin.generated {
             return Err("Make an editable copy of these generated notes first.");
@@ -133,17 +229,21 @@ impl NoteMove {
                 .events
                 .iter()
                 .zip(&output.origins)
-                .filter_map(|(event, origin)| SourceNote::read(event, *origin))
+                .filter_map(|(event, origin)| SourceNote::read(event, origin.clone()))
         };
         let shared_timing = !notes().any(|note| {
             note.start == selected.start
                 && (note.origin.step != selected.origin.step || note.gate != selected.gate)
         });
-        let timing = if shared_timing {
-            selected.timing(source)?
+        let modern = program.explicit_timing();
+        let same_onset = || notes().any(|note| note.start != selected.start &&
+            note.time == selected.time && note.origin.placement == selected.origin.placement);
+        let explicit = if modern && shared_timing && selected.origin.chord_member.is_none() {
+            ExplicitMove::prepare(source, program, &selected, pitch_bytes)
         } else {
             None
         };
+        let timing = if shared_timing && (!modern || !same_onset()) { selected.timing(source)? } else { None };
         let previous = if timing.is_some() {
             let candidate = notes()
                 .filter(|note| {
@@ -174,11 +274,15 @@ impl NoteMove {
             beat: selected.time,
             pitch_range,
             timing,
+            explicit,
             previous,
         })
     }
 
     fn bounds(&self) -> (f64, f64) {
+        if let Some(explicit) = &self.explicit {
+            return (-explicit.before, explicit.after);
+        }
         (
             self.previous
                 .as_ref()
@@ -211,6 +315,10 @@ impl NoteMove {
             if midi != self.midi {
                 edits.push(self.pitch_range.replace(pitch.clone()));
             }
+        } else if let Some(explicit) = &self.explicit {
+            let edit = explicit.patch(delta, &pitch);
+            edits.push(edit.0);
+            source_offset = edit.1;
         } else if let Some(timing) = &self.timing {
             let note = format!(
                 "{pitch}{}@{} {}",
@@ -278,17 +386,14 @@ impl<'a> SourceNote<'a> {
     }
 
     fn pitch_bytes(&self, source: &str) -> Result<(usize, usize), &'static str> {
-        let note = source
-            .get(self.start..self.end)
-            .ok_or("The source range changed.")?;
-        let mut fragment = note;
-        if let Some(member) = self.origin.chord_member {
-            fragment = fragment.strip_prefix('[').ok_or("The chord changed.")?;
-            for _ in 0..member {
-                fragment = fragment.split_once(',').ok_or("The chord changed.")?.1;
+        let [start, end] = self.origin.member_span.unwrap_or([self.start, self.end]);
+        let fragment = source.get(start..end).ok_or("The source range changed.")?;
+        if let Some(alias) = &self.origin.alias {
+            if fragment.starts_with(alias) {
+                return Ok((start, start + alias.len()));
             }
+            return Err("The hit alias changed.");
         }
-        fragment = fragment.trim_start();
         let length = fragment.find(|c: char| !matches!(c, 'A'..='G' | 'a'..='g' | '0'..='9' | '#' | '♯' | '♭' | '+' | '-'))
             .unwrap_or(fragment.len());
         let mut spelling = fragment[..length].chars();
@@ -307,7 +412,6 @@ impl<'a> SourceNote<'a> {
         if note_to_midi(&normalized) != note_to_midi(self.pitch) {
             return Err("The note pitch changed.");
         }
-        let start = self.end - fragment.len();
         Ok((start, start + length))
     }
 

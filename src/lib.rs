@@ -115,6 +115,7 @@ impl SongDocument {
         #[derive(serde::Serialize)]
         struct Inspection<'a> {
             program: &'a ast::Program,
+            explicit_timing: bool,
             score: &'a compiler::EventList,
             cursor_beat: f64,
             origins: &'a [compiler::EditorOrigin],
@@ -122,9 +123,11 @@ impl SongDocument {
             instruments: &'a [compiler::EditorInstrument],
             required_presets: &'a [String],
             libraries: &'a [libraries::SampleLibrary],
+            kit_bindings: &'a [compiler::KitBinding],
         }
-        serde_wasm_bindgen::to_value(&Inspection {
+        let inspection = Inspection {
             program: &self.program,
+            explicit_timing: self.program.explicit_timing(),
             score: &self.output.score,
             cursor_beat: self.output.cursor_beat,
             origins: &self.output.origins,
@@ -132,15 +135,20 @@ impl SongDocument {
             instruments: &self.output.instruments,
             required_presets: &self.presets,
             libraries: &self.output.libraries,
-        }).map_err(|error| JsValue::from_str(&error.to_string()))
+            kit_bindings: &self.output.kit_bindings,
+        };
+        serde::Serialize::serialize(&inspection, &serde_wasm_bindgen::Serializer::new().serialize_maps_as_objects(true))
+            .map_err(|error| JsValue::from_str(&error.to_string()))
     }
 
     pub fn note_move(&self, event_index: usize) -> Result<editor_move::NoteMove, JsValue> {
-        editor_move::NoteMove::prepare(&self.source, &self.output, event_index).map_err(JsValue::from_str)
+        editor_move::NoteMove::prepare(&self.source, &self.program, &self.output, event_index).map_err(JsValue::from_str)
     }
 
     pub fn package_bytes(&self) -> Result<Vec<u8>, JsValue> {
-        package::SongPackage::from_compiled(self.output.score.clone(), self.output.libraries.clone())
+        package::SongPackage::from_compiled(
+            self.output.score.clone(), self.output.libraries.clone(), self.output.kit_bindings.clone(),
+        )
             .and_then(|package| package.to_bytes())
             .map_err(|error| JsValue::from_str(&error))
     }
@@ -164,10 +172,12 @@ pub fn inspect_song_package(bytes: &[u8]) -> Result<JsValue, JsValue> {
     struct Dependencies<'a> {
         required_presets: &'a [String],
         libraries: &'a [libraries::SampleLibrary],
+        kit_bindings: &'a [compiler::KitBinding],
     }
     serde_wasm_bindgen::to_value(&Dependencies {
         required_presets: package.required_presets(),
         libraries: package.libraries(),
+        kit_bindings: package.kit_bindings(),
     }).map_err(|error| JsValue::from_str(&error.to_string()))
 }
 
@@ -224,6 +234,18 @@ enum WasmLoadedChild {
     },
     Oscillator {
         waveform: String,
+        #[serde(default)]
+        partials: Option<Vec<f64>>,
+        #[serde(default)]
+        brightness: Option<f64>,
+        #[serde(default)]
+        lowpass: Option<f64>,
+        #[serde(default)]
+        highpass: Option<f64>,
+        #[serde(default)]
+        tremolo_rate: Option<f64>,
+        #[serde(default)]
+        tremolo_depth: Option<f64>,
         #[serde(default)]
         mixer: Option<f64>,
         #[serde(default)]
@@ -300,6 +322,12 @@ fn build_composite_child(child: &WasmLoadedChild) -> dsp::composite::CompositeCh
         }
         WasmLoadedChild::Oscillator {
             waveform,
+            partials,
+            brightness,
+            lowpass,
+            highpass,
+            tremolo_rate,
+            tremolo_depth,
             mixer,
             detune,
             attack,
@@ -308,6 +336,12 @@ fn build_composite_child(child: &WasmLoadedChild) -> dsp::composite::CompositeCh
             release,
         } => dsp::composite::CompositeChild::Oscillator(compiler::InstrumentConfig {
             waveform: waveform.clone(),
+            partials: partials.clone(),
+            brightness: *brightness,
+            lowpass: *lowpass,
+            highpass: *highpass,
+            tremolo_rate: *tremolo_rate,
+            tremolo_depth: *tremolo_depth,
             mixer: *mixer,
             detune: *detune,
             attack: *attack,
