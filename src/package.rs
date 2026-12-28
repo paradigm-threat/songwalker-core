@@ -136,6 +136,8 @@ pub(crate) fn score_timing_with_defaults(
     let mut tuning = None;
     let mut room_mix = None;
     let mut delay_mix = None;
+    let mut delay_beats = None;
+    let mut delay_feedback = None;
     let mut chorus_mix = None;
     let mut compressor_threshold = None;
     for event in &score.events {
@@ -147,6 +149,8 @@ pub(crate) fn score_timing_with_defaults(
             "track.tuningPitch" => (&mut tuning, 100.0, 1_000.0),
             "song.roomMix" => (&mut room_mix, 0.0, 1.0),
             "song.delayMix" => (&mut delay_mix, 0.0, 1.0),
+            "song.delayBeats" => (&mut delay_beats, 0.03125, 4.0),
+            "song.delayFeedback" => (&mut delay_feedback, 0.0, 0.85),
             "song.chorusMix" => (&mut chorus_mix, 0.0, 1.0),
             "song.compressorThreshold" => (&mut compressor_threshold, -60.0, 0.0),
             _ => continue,
@@ -163,18 +167,34 @@ pub(crate) fn score_timing_with_defaults(
         }
         *slot = Some(number);
     }
+    let bpm = bpm.unwrap_or(default_bpm);
+    if delay_beats.is_some_and(|beats| beats * 60.0 / bpm > 2.0) {
+        return Err("Song delay must be at most two seconds at the selected tempo".into());
+    }
     Ok(ScoreTiming {
-        bpm: bpm.unwrap_or(default_bpm),
+        bpm,
         tuning_hz: tuning.unwrap_or(default_tuning),
     })
 }
 
+pub(crate) const MAX_ADDITIVE_PARTIALS: usize = 16;
+
 pub(crate) fn validate_instrument(instrument: &InstrumentConfig) -> Result<(), String> {
     if !matches!(
         instrument.waveform.as_str(),
-        "sine" | "triangle" | "square" | "saw" | "sawtooth"
+        "sine" | "triangle" | "square" | "saw" | "sawtooth" | "additive"
     ) {
         return Err(format!("Unknown waveform '{}'", instrument.waveform));
+    }
+    if instrument.waveform == "additive" {
+        if !instrument.partials.as_ref().is_some_and(|gains| {
+            (1..=MAX_ADDITIVE_PARTIALS).contains(&gains.len())
+                && gains.iter().all(|gain| (0.0..=1.0).contains(gain))
+        }) {
+            return Err("Additive needs 1 to 16 partial gains between 0 and 1".into());
+        }
+    } else if instrument.partials.is_some() || instrument.brightness.is_some() {
+        return Err("Partials and brightness require an additive oscillator".into());
     }
     for (name, value, low, high) in [
         ("attack", instrument.attack, 0.0, 120.0),
@@ -183,6 +203,11 @@ pub(crate) fn validate_instrument(instrument: &InstrumentConfig) -> Result<(), S
         ("sustain", instrument.sustain, 0.0, 1.0),
         ("gain", instrument.mixer, 0.0, 1.0),
         ("detune", instrument.detune, -1200.0, 1200.0),
+        ("brightness", instrument.brightness, 0.0, 1.0),
+        ("lowpass", instrument.lowpass, 20.0, 20_000.0),
+        ("highpass", instrument.highpass, 20.0, 20_000.0),
+        ("tremoloRate", instrument.tremolo_rate, 0.01, 20.0),
+        ("tremoloDepth", instrument.tremolo_depth, 0.0, 1.0),
     ] {
         if value.is_some_and(|value| !(low..=high).contains(&value)) {
             return Err(format!("Oscillator {name} must be in {low}..={high}"));
@@ -234,7 +259,7 @@ pub(crate) fn validate_score(score: &EventList) -> Result<(), String> {
                 if !matches!(
                     target.as_str(),
                     "track.beatsPerMinute" | "track.tuningPitch" | "track.instrument" | "song.roomMix"
-                        | "song.delayMix" | "song.chorusMix" | "song.compressorThreshold"
+                        | "song.delayMix" | "song.delayBeats" | "song.delayFeedback" | "song.chorusMix" | "song.compressorThreshold"
                 ) =>
             {
                 return Err(format!("Unsupported property '{target}' in finite score"));

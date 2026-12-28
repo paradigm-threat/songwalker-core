@@ -9,6 +9,7 @@ pub enum Waveform {
     Square,
     Sawtooth,
     Triangle,
+    Additive,
 }
 
 /// A band-limited oscillator with anti-aliasing (PolyBLEP).
@@ -19,6 +20,7 @@ pub struct Oscillator {
     pub detune: f64, // in cents
     phase: f64,
     sample_rate: f64,
+    partials: Vec<f64>,
 }
 
 impl Oscillator {
@@ -29,6 +31,7 @@ impl Oscillator {
             detune: 0.0,
             phase: 0.0,
             sample_rate,
+            partials: Vec::new(),
         }
     }
 
@@ -50,13 +53,47 @@ impl Oscillator {
             Waveform::Sawtooth => self.sawtooth(inc),
             Waveform::Square => self.square(inc),
             Waveform::Triangle => self.triangle(inc),
+            Waveform::Additive => self.additive(inc),
         };
 
         self.phase += inc;
         if self.phase >= 1.0 {
-            self.phase -= 1.0;
+            self.phase = self.phase.fract();
         }
 
+        sample
+    }
+
+    pub(super) fn set_partials(&mut self, gains: &[f64], brightness: f64) {
+        let mut scale = 1.0;
+        self.partials = gains.iter().take(crate::package::MAX_ADDITIVE_PARTIALS).map(|gain| {
+            let level = gain.clamp(0.0, 1.0) * scale;
+            scale *= brightness.clamp(0.0, 1.0);
+            level
+        }).collect();
+        let normalization = self.partials.iter().sum::<f64>().max(1.0);
+        for gain in &mut self.partials {
+            *gain /= normalization;
+        }
+    }
+
+    fn additive(&self, inc: f64) -> f64 {
+        let (sin, cos) = (2.0 * PI * self.phase).sin_cos();
+        let mut prior = 0.0;
+        let mut harmonic = sin;
+        let mut sample = 0.0;
+        for (index, gain) in self.partials.iter().enumerate() {
+            let cycles = (index + 1) as f64 * inc;
+            if cycles >= 0.5 {
+                break;
+            }
+            // Smoothly attenuate a partial before it reaches Nyquist.
+            let taper = ((0.5 - cycles) / 0.05).clamp(0.0, 1.0);
+            sample += harmonic * gain * taper;
+            let next = 2.0 * cos * harmonic - prior;
+            prior = harmonic;
+            harmonic = next;
+        }
         sample
     }
 

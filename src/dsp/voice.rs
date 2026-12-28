@@ -3,6 +3,7 @@
 use crate::compiler::InstrumentConfig;
 
 use super::envelope::Envelope;
+use super::filter::{BiquadFilter, FilterType};
 use super::oscillator::{Oscillator, Waveform};
 
 /// A single voice: one oscillator shaped by an ADSR envelope.
@@ -13,6 +14,8 @@ pub struct Voice {
     /// Velocity gain [0, 1].
     pub velocity: f64,
     gain: f64,
+    filters: Vec<BiquadFilter>,
+    tremolo: Option<(Oscillator, f64)>,
     /// Sample offset when this voice should be released (gate off).
     pub release_sample: usize,
     /// Whether this voice has been released and envelope is done.
@@ -26,6 +29,7 @@ fn parse_waveform(s: &str) -> Waveform {
         "square" => Waveform::Square,
         "sawtooth" | "saw" => Waveform::Sawtooth,
         "triangle" => Waveform::Triangle,
+        "additive" => Waveform::Additive,
         _ => Waveform::Triangle,
     }
 }
@@ -37,6 +41,8 @@ impl Voice {
             envelope: Envelope::new(sample_rate),
             velocity: 1.0,
             gain: 1.0,
+            filters: Vec::new(),
+            tremolo: None,
             release_sample: usize::MAX,
             finished: false,
         }
@@ -46,6 +52,9 @@ impl Voice {
     pub fn with_config(sample_rate: f64, config: &InstrumentConfig) -> Self {
         let waveform = parse_waveform(&config.waveform);
         let mut osc = Oscillator::new(waveform, sample_rate);
+        if waveform == Waveform::Additive {
+            osc.set_partials(config.partials.as_deref().unwrap_or_default(), config.brightness.unwrap_or(1.0));
+        }
         if let Some(detune) = config.detune {
             osc.detune = detune;
         }
@@ -64,11 +73,27 @@ impl Voice {
             env.release = r;
         }
 
+        let filters = [(FilterType::Highpass, config.highpass), (FilterType::Lowpass, config.lowpass)]
+            .into_iter()
+            .filter_map(|(kind, cutoff)| {
+                let mut filter = BiquadFilter::new(kind, sample_rate);
+                filter.set_frequency(cutoff?.min(sample_rate * 0.45));
+                Some(filter)
+            })
+            .collect();
+        let tremolo = config.tremolo_depth.filter(|&depth| depth > 0.0).map(|depth| {
+            let mut lfo = Oscillator::new(Waveform::Sine, sample_rate);
+            lfo.frequency = config.tremolo_rate.unwrap_or(1.0);
+            (lfo, depth)
+        });
+
         Voice {
             oscillator: osc,
             envelope: env,
             velocity: 1.0,
             gain: config.mixer.unwrap_or(1.0).clamp(0.0, 1.0),
+            filters,
+            tremolo,
             release_sample: usize::MAX,
             finished: false,
         }
@@ -78,6 +103,12 @@ impl Voice {
     pub fn note_on(&mut self, frequency: f64, velocity: f64) {
         self.oscillator.frequency = frequency;
         self.oscillator.reset();
+        for filter in &mut self.filters {
+            filter.reset();
+        }
+        if let Some((lfo, _)) = &mut self.tremolo {
+            lfo.reset();
+        }
         self.velocity = velocity;
         self.finished = false;
         self.envelope.gate_on();
@@ -101,7 +132,11 @@ impl Voice {
             self.finished = true;
         }
 
-        osc * env * self.velocity * self.gain
+        let filtered = self.filters.iter_mut().fold(osc, |value, filter| filter.process(value));
+        let level = self.tremolo.as_mut().map_or(1.0, |(lfo, depth)| {
+            1.0 - *depth * (1.0 - lfo.next_sample()) * 0.5
+        });
+        filtered * level * env * self.velocity * self.gain
     }
 
     /// Is this voice done (envelope finished)?

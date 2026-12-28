@@ -355,8 +355,11 @@ struct StreamEffects {
 }
 
 impl StreamEffects {
-    fn for_score(score: &EventList, rate: f64, room: Option<ReverbConfig>) -> Option<Self> {
+    fn for_score(score: &EventList, rate: f64, bpm: f64, room: Option<ReverbConfig>) -> Option<Self> {
         let mut effects = Self { chorus: None, delay: None, reverb: None, compressor: None };
+        let mut delay_mix = 0.0;
+        let mut delay_seconds = 0.25;
+        let mut delay_feedback = 0.25;
         for event in &score.events {
             let EventKind::SetProperty { target, value } = &event.kind else { continue };
             let Ok(value) = value.parse::<f64>() else { continue };
@@ -364,9 +367,11 @@ impl StreamEffects {
                 "song.chorusMix" if (0.0..=1.0).contains(&value) && effects.chorus.is_none() && value > 0.0 => {
                     effects.chorus = Some(Chorus::with_params(rate, 0.4, 0.0012, value));
                 }
-                "song.delayMix" if (0.0..=1.0).contains(&value) && effects.delay.is_none() && value > 0.0 => {
-                    effects.delay = Some(Delay::with_params(rate, 0.25, 0.25, 0.25, value));
+                "song.delayMix" if (0.0..=1.0).contains(&value) => delay_mix = value,
+                "song.delayBeats" if (0.03125..=4.0).contains(&value) => {
+                    delay_seconds = (value * 60.0 / bpm).min(2.0);
                 }
+                "song.delayFeedback" if (0.0..=0.85).contains(&value) => delay_feedback = value,
                 "song.roomMix" if room.is_none() && (0.0..=1.0).contains(&value)
                     && effects.reverb.is_none() && value > 0.0 => {
                     effects.reverb = Some(Reverb::with_params(rate, 0.5, 0.5, value));
@@ -378,6 +383,9 @@ impl StreamEffects {
                 }
                 _ => {}
             }
+        }
+        if delay_mix > 0.0 {
+            effects.delay = Some(Delay::with_params(rate, delay_seconds, delay_seconds, delay_feedback, delay_mix));
         }
         if let Some(room) = room {
             effects.reverb = Some(Reverb::with_params(rate, room.room_size, room.damping, room.mix));
@@ -798,7 +806,7 @@ impl AudioEngine {
         scheduled.sort_by_key(|n| n.start_sample);
 
         // Compute total output length based on EndMode
-        let effects = StreamEffects::for_score(event_list, self.sample_rate, room);
+        let effects = StreamEffects::for_score(event_list, self.sample_rate, timing.bpm, room);
         let effect_settings = event_list.events.iter().filter_map(|event| {
             let EventKind::SetProperty { target, value } = &event.kind else { return None; };
             target.starts_with("song.").then(|| (target.clone(), value.clone()))

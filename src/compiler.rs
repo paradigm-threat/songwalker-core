@@ -36,8 +36,26 @@ impl Default for EndMode {
 /// implicitly, so `const` values at song level are accessible.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct InstrumentConfig {
-    /// Waveform type: "sine", "square", "sawtooth", "triangle".
+    /// Basic waveform or a bounded additive sine oscillator.
     pub waveform: String,
+    /// Gains of the fundamental and consecutive harmonics.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub partials: Option<Vec<f64>>,
+    /// Gain multiplier per harmonic step above the fundamental.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub brightness: Option<f64>,
+    /// Low-pass cutoff in Hz.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lowpass: Option<f64>,
+    /// High-pass cutoff in Hz.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub highpass: Option<f64>,
+    /// Tremolo frequency in Hz.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tremolo_rate: Option<f64>,
+    /// Tremolo amount, zero to one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tremolo_depth: Option<f64>,
     /// ADSR envelope attack time in seconds (None = use engine default).
     pub attack: Option<f64>,
     /// ADSR envelope decay time in seconds.
@@ -59,6 +77,12 @@ impl Default for InstrumentConfig {
     fn default() -> Self {
         InstrumentConfig {
             waveform: "triangle".to_string(),
+            partials: None,
+            brightness: None,
+            lowpass: None,
+            highpass: None,
+            tremolo_rate: None,
+            tremolo_depth: None,
             attack: None,
             decay: None,
             sustain: None,
@@ -508,6 +532,18 @@ fn oscillator(ctx: &CompileCtx, argument: Option<&Expr>) -> Result<InstrumentCon
             config.waveform.clone_from(waveform);
             continue;
         }
+        if canonical == "partials" {
+            let Expr::Array(partials) = value else {
+                return Err("Additive partials require an array of gains".into());
+            };
+            if !(1..=crate::package::MAX_ADDITIVE_PARTIALS).contains(&partials.len()) {
+                return Err("Additive needs 1 to 16 partial gains".into());
+            }
+            config.partials = Some(partials.iter().map(|partial| {
+                numeric_value(ctx, partial).ok_or("Additive partial gains must be numbers or numeric constants")
+            }).collect::<Result<Vec<_>, _>>()?);
+            continue;
+        }
         let value = numeric_value(ctx, value)
             .ok_or_else(|| format!("Oscillator '{key}' needs a number or numeric constant"))?;
         match canonical {
@@ -517,6 +553,11 @@ fn oscillator(ctx: &CompileCtx, argument: Option<&Expr>) -> Result<InstrumentCon
             "release" => config.release = Some(value),
             "detune" => config.detune = Some(value),
             "mixer" => config.mixer = Some(value),
+            "lowpass" => config.lowpass = Some(value),
+            "highpass" => config.highpass = Some(value),
+            "tremoloRate" => config.tremolo_rate = Some(value),
+            "tremoloDepth" => config.tremolo_depth = Some(value),
+            "brightness" => config.brightness = Some(value),
             _ => return Err(format!("Unknown oscillator property '{key}'")),
         }
     }
@@ -656,7 +697,7 @@ fn compile_assignment(ctx: &mut CompileCtx, target: &str, value: &Expr, start: u
             return set_drum_map(ctx, target.strip_suffix(".noteNames").unwrap(), value);
         }
         "track.beatsPerMinute" | "track.tuningPitch" | "track.a4Frequency"
-        | "song.roomMix" | "song.delayMix" | "song.chorusMix" | "song.compressorThreshold" => {
+        | "song.roomMix" | "song.delayMix" | "song.delayBeats" | "song.delayFeedback" | "song.chorusMix" | "song.compressorThreshold" => {
             let value =
                 numeric_value(ctx, value).ok_or_else(|| format!("{target} needs a number"))?;
             let target = if target == "track.a4Frequency" {

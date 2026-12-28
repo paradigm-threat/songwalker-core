@@ -235,6 +235,18 @@ enum WasmLoadedChild {
     Oscillator {
         waveform: String,
         #[serde(default)]
+        partials: Option<Vec<f64>>,
+        #[serde(default)]
+        brightness: Option<f64>,
+        #[serde(default)]
+        lowpass: Option<f64>,
+        #[serde(default)]
+        highpass: Option<f64>,
+        #[serde(default)]
+        tremolo_rate: Option<f64>,
+        #[serde(default)]
+        tremolo_depth: Option<f64>,
+        #[serde(default)]
         mixer: Option<f64>,
         #[serde(default)]
         detune: Option<f64>,
@@ -310,6 +322,12 @@ fn build_composite_child(child: &WasmLoadedChild) -> dsp::composite::CompositeCh
         }
         WasmLoadedChild::Oscillator {
             waveform,
+            partials,
+            brightness,
+            lowpass,
+            highpass,
+            tremolo_rate,
+            tremolo_depth,
             mixer,
             detune,
             attack,
@@ -318,6 +336,12 @@ fn build_composite_child(child: &WasmLoadedChild) -> dsp::composite::CompositeCh
             release,
         } => dsp::composite::CompositeChild::Oscillator(compiler::InstrumentConfig {
             waveform: waveform.clone(),
+            partials: partials.clone(),
+            brightness: *brightness,
+            lowpass: *lowpass,
+            highpass: *highpass,
+            tremolo_rate: *tremolo_rate,
+            tremolo_depth: *tremolo_depth,
             mixer: *mixer,
             detune: *detune,
             attack: *attack,
