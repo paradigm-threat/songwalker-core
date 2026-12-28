@@ -47,7 +47,16 @@ impl Oscillator {
 
     /// Generate the next sample.
     pub fn next_sample(&mut self) -> f64 {
-        let inc = self.phase_inc();
+        self.sample_at_increment(self.phase_inc())
+    }
+
+    pub(super) fn next_sample_with_vibrato(&mut self, cents: f64) -> f64 {
+        let inc = self.frequency * ((self.detune + cents) / 1200.0).exp2()
+            / self.sample_rate;
+        self.sample_at_increment(inc)
+    }
+
+    fn sample_at_increment(&mut self, inc: f64) -> f64 {
         let sample = match self.waveform {
             Waveform::Sine => self.sine(),
             Waveform::Sawtooth => self.sawtooth(inc),

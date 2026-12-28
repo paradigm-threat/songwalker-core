@@ -15,11 +15,27 @@ pub struct Voice {
     pub velocity: f64,
     gain: f64,
     filters: Vec<BiquadFilter>,
-    tremolo: Option<(Oscillator, f64)>,
+    modulation: Option<Modulation>,
     /// Sample offset when this voice should be released (gate off).
     pub release_sample: usize,
     /// Whether this voice has been released and envelope is done.
     finished: bool,
+}
+
+#[derive(Debug, Clone)]
+struct Modulation {
+    lfo: Oscillator,
+    tremolo_depth: f64,
+    vibrato_depth: f64,
+    filter: Option<FilterModulation>,
+}
+
+#[derive(Debug, Clone)]
+struct FilterModulation {
+    cutoff: f64,
+    depth: f64,
+    max_cutoff: f64,
+    until_update: u8,
 }
 
 /// Parse a waveform string to a Waveform enum value.
@@ -42,7 +58,7 @@ impl Voice {
             velocity: 1.0,
             gain: 1.0,
             filters: Vec::new(),
-            tremolo: None,
+            modulation: None,
             release_sample: usize::MAX,
             finished: false,
         }
@@ -81,10 +97,19 @@ impl Voice {
                 Some(filter)
             })
             .collect();
-        let tremolo = config.tremolo_depth.filter(|&depth| depth > 0.0).map(|depth| {
+        let tremolo_depth = config.tremolo_depth.unwrap_or(0.0).clamp(0.0, 1.0);
+        let vibrato_depth = config.vibrato_depth.unwrap_or(0.0).clamp(0.0, 100.0);
+        let filter_depth = config.filter_motion.unwrap_or(0.0).clamp(0.0, 2.0);
+        let filter = config.lowpass.filter(|_| filter_depth > 0.0).map(|cutoff| FilterModulation {
+            cutoff,
+            depth: filter_depth,
+            max_cutoff: sample_rate * 0.45,
+            until_update: 0,
+        });
+        let modulation = (tremolo_depth > 0.0 || vibrato_depth > 0.0 || filter.is_some()).then(|| {
             let mut lfo = Oscillator::new(Waveform::Sine, sample_rate);
             lfo.frequency = config.tremolo_rate.unwrap_or(1.0);
-            (lfo, depth)
+            Modulation { lfo, tremolo_depth, vibrato_depth, filter }
         });
 
         Voice {
@@ -93,7 +118,7 @@ impl Voice {
             velocity: 1.0,
             gain: config.mixer.unwrap_or(1.0).clamp(0.0, 1.0),
             filters,
-            tremolo,
+            modulation,
             release_sample: usize::MAX,
             finished: false,
         }
@@ -106,8 +131,11 @@ impl Voice {
         for filter in &mut self.filters {
             filter.reset();
         }
-        if let Some((lfo, _)) = &mut self.tremolo {
-            lfo.reset();
+        if let Some(modulation) = &mut self.modulation {
+            modulation.lfo.reset();
+            if let Some(filter) = &mut modulation.filter {
+                filter.until_update = 0;
+            }
         }
         self.velocity = velocity;
         self.finished = false;
@@ -125,7 +153,29 @@ impl Voice {
             return 0.0;
         }
 
-        let osc = self.oscillator.next_sample();
+        let (osc, level) = if let Some(modulation) = &mut self.modulation {
+            let phase = modulation.lfo.next_sample();
+            if let (Some(sweep), Some(lowpass)) = (&mut modulation.filter, self.filters.last_mut()) {
+                // The low-pass is last in the chain. Rate-limit coefficient updates
+                // and keep the update phase in the voice's seek/checkpoint state.
+                if sweep.until_update == 0 {
+                    let cutoff = (sweep.cutoff * (phase * sweep.depth).exp2())
+                        .clamp(20.0, sweep.max_cutoff.max(20.0));
+                    lowpass.set_frequency(cutoff);
+                    sweep.until_update = 31;
+                } else {
+                    sweep.until_update -= 1;
+                }
+            }
+            let osc = if modulation.vibrato_depth > 0.0 {
+                self.oscillator.next_sample_with_vibrato(phase * modulation.vibrato_depth)
+            } else {
+                self.oscillator.next_sample()
+            };
+            (osc, 1.0 - modulation.tremolo_depth * (1.0 - phase) * 0.5)
+        } else {
+            (self.oscillator.next_sample(), 1.0)
+        };
         let env = self.envelope.next_sample();
 
         if self.envelope.is_finished() {
@@ -133,9 +183,6 @@ impl Voice {
         }
 
         let filtered = self.filters.iter_mut().fold(osc, |value, filter| filter.process(value));
-        let level = self.tremolo.as_mut().map_or(1.0, |(lfo, depth)| {
-            1.0 - *depth * (1.0 - lfo.next_sample()) * 0.5
-        });
         filtered * level * env * self.velocity * self.gain
     }
 

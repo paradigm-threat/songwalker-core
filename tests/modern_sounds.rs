@@ -40,7 +40,7 @@ fn additive_respects_partials_tuning_and_output_headroom_at_both_rates() {
 fn additive_filters_modulation_and_effect_tails_survive_package_seek() {
     for rate in [44_100.0, 48_000.0] {
         let source = score(
-            "type: 'additive', partials: [1, 0.3, 0.2], highpass: 85, lowpass: 950, tremoloRate: 1.2, tremoloDepth: 0.2",
+            "type: 'additive', partials: [1, 0.3, 0.2], highpass: 85, lowpass: 950, tremoloRate: 1.2, tremoloDepth: 0.2, vibratoDepth: 28, filterMotion: 0.8",
             "song.chorusMix = 0.1; song.delayMix = 0.2; song.delayBeats = 0.5; song.delayFeedback = 0.33; song.roomMix = 0.1;",
         );
         let decoded = SongPackage::from_bytes(&source.to_bytes().unwrap()).unwrap();
@@ -87,9 +87,30 @@ fn malformed_partial_and_effect_values_are_rejected() {
     for config in [
         "type: 'additive'", "type: 'additive', partials: []", "type: 'additive', partials: [-0.1]",
         "type: 'additive', partials: [1], brightness: 1.01", "type: 'sine', partials: [1]",
-        "type: 'sine', lowpass: 0", "type: 'triangle', tremoloDepth: 1.1",
+        "type: 'sine', lowpass: 0", "type: 'triangle', tremoloDepth: 1.1", "vibratoDepth: 101",
+        "filterMotion: 1", "lowpass: 900, filterMotion: 2.1",
     ] {
         assert!(SongPackage::compile(&format!("const instrument = Oscillator({{{config}}});")).is_err(), "{config}");
     }
     assert!(SongPackage::compile("track.beatsPerMinute = 6; song.delayBeats = 2;").is_err());
+}
+
+#[test]
+fn vibrato_changes_pitch_and_filter_motion_changes_cutoff_without_clipping() {
+    let rate = 48_000.0;
+    let engine = AudioEngine::new(rate);
+    let vibrato = engine.render(score("type: 'sine', tremoloRate: 1.0, vibratoDepth: 80", "").score());
+    let crossings = |start, end| {
+        vibrato[start..end].windows(2).filter(|pair| pair[0] <= 0.0 && pair[1] > 0.0).count()
+    };
+    assert!(crossings(9_600, 14_400) > crossings(33_600, 38_400) + 1);
+
+    let sweep = engine.render(score(
+        "type: 'additive', partials: [0, 0, 1], lowpass: 800, tremoloRate: 1.0, filterMotion: 1.5",
+        "",
+    ).score());
+    let open = partial_level(&sweep[9_600..14_400], A4 * 3.0, rate);
+    let closed = partial_level(&sweep[33_600..38_400], A4 * 3.0, rate);
+    assert!(open > closed * 3.0);
+    assert!(vibrato.iter().chain(&sweep).all(|sample| sample.is_finite() && sample.abs() <= 0.35));
 }

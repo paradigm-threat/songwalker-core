@@ -138,6 +138,10 @@ pub struct OscillatorConfig {
     pub tremolo_rate: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tremolo_depth: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub vibrato_depth: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub filter_motion: Option<f64>,
     /// Detune in cents.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detune: Option<f64>,
@@ -641,6 +645,8 @@ mod tests {
                     highpass: None,
                     tremolo_rate: None,
                     tremolo_depth: None,
+                    vibrato_depth: None,
+                    filter_motion: None,
                     detune: None,
                     envelope: Some(ADSRConfig {
                         attack: 0.01,
@@ -758,6 +764,8 @@ mod tests {
                             highpass: None,
                             tremolo_rate: None,
                             tremolo_depth: None,
+                            vibrato_depth: None,
+                            filter_motion: None,
                             detune: None,
                             envelope: None,
                             mixer: Some(0.5),
@@ -772,6 +780,8 @@ mod tests {
                             highpass: None,
                             tremolo_rate: None,
                             tremolo_depth: None,
+                            vibrato_depth: None,
+                            filter_motion: None,
                             detune: Some(7.0),
                             envelope: None,
                             mixer: Some(0.3),
