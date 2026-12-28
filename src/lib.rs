@@ -11,6 +11,7 @@ pub mod migration;
 pub mod package;
 pub mod parser;
 pub mod preset;
+pub mod realtime;
 pub mod token;
 
 use crate::error::SongWalkerError;

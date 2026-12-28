@@ -72,6 +72,18 @@ impl Parser {
         }
     }
 
+    fn expect_word(&mut self, word: &str) -> Result<(), ParseError> {
+        if matches!(self.peek(), Token::Ident(name) if name == word) {
+            self.advance();
+            return Ok(());
+        }
+        Err(ParseError::UnexpectedToken {
+            expected: word.into(),
+            found: self.peek(),
+            span: self.span(),
+        })
+    }
+
     fn expect_ident(&mut self) -> Result<String, ParseError> {
         match self.peek() {
             Token::Ident(name) => {
@@ -169,9 +181,104 @@ impl Parser {
                 }
             }
             Token::Const => self.parse_const_decl(),
+            Token::Ident(name)
+                if name == "when" && matches!(self.peek_at(1), Token::Ident(state) if state == "state") =>
+            {
+                self.parse_when()
+            }
             Token::Ident(_) => self.parse_ident_statement(false),
             _ => Err(ParseError::UnexpectedToken {
                 expected: "statement (track, const, identifier, or comment)".into(),
+                found: self.peek(),
+                span: self.span(),
+            }),
+        }
+    }
+
+    fn parse_when(&mut self) -> Result<Statement, ParseError> {
+        let span_start = self.advance().span.start;
+        let key = self.parse_state_key()?;
+        let condition = match self.peek() {
+            Token::EqEq => {
+                self.advance();
+                WhenCondition::Equals { key, value: self.parse_when_value()? }
+            }
+            Token::Neq => {
+                self.advance();
+                self.expect_word("prev")?;
+                self.expect(&Token::LParen)?;
+                let span = self.span();
+                let previous_key = self.parse_state_key()?;
+                if key != previous_key {
+                    return Err(ParseError::UnexpectedToken {
+                        expected: format!("state.{key}"),
+                        found: Token::Ident(format!("state.{previous_key}")),
+                        span,
+                    });
+                }
+                self.expect(&Token::RParen)?;
+                WhenCondition::Changed { key }
+            }
+            Token::Ident(word) if word == "in" => {
+                self.advance();
+                self.expect(&Token::LBracket)?;
+                let values = self.parse_expression_list(&Token::RBracket, Self::parse_when_value)?;
+                self.expect(&Token::RBracket)?;
+                WhenCondition::In { key, values }
+            }
+            _ => return Err(ParseError::UnexpectedToken {
+                expected: "==, != prev(state.key), or in [...]".into(),
+                found: self.peek(),
+                span: self.span(),
+            }),
+        };
+        self.expect(&Token::Arrow)?;
+        let action = if matches!(self.peek(), Token::Ident(word) if word == "continue") {
+            self.advance();
+            WhenAction::Continue
+        } else {
+            self.expect_word("playSong")?;
+            self.expect(&Token::LParen)?;
+            let value = self.parse_when_value()?;
+            self.expect(&Token::RParen)?;
+            WhenAction::PlaySong(value)
+        };
+        let span_end = self.tokens[self.pos - 1].span.end;
+        Ok(Statement::When { rule: WhenRule { condition, action }, span_start, span_end })
+    }
+
+    fn parse_state_key(&mut self) -> Result<String, ParseError> {
+        self.expect_word("state")?;
+        self.expect(&Token::Dot)?;
+        self.expect_ident()
+    }
+
+    fn parse_when_value(&mut self) -> Result<WhenValue, ParseError> {
+        match self.peek() {
+            Token::Ident(word) if word == "state" => self.parse_state_key().map(WhenValue::StateKey),
+            Token::Ident(word) if matches!(word.as_str(), "true" | "false") => {
+                self.advance();
+                Ok(WhenValue::Literal(StateValue::Bool(word == "true")))
+            }
+            Token::StringLit(text) => {
+                self.advance();
+                Ok(WhenValue::Literal(StateValue::Text(text)))
+            }
+            Token::Number(_) | Token::Minus => {
+                let span = self.span();
+                let sign = if self.eat(&Token::Minus) { -1.0 } else { 1.0 };
+                let value = self.expect_number()? * sign;
+                if !value.is_finite() {
+                    return Err(ParseError::UnexpectedToken {
+                        expected: "a finite number".into(),
+                        found: Token::Number(value),
+                        span,
+                    });
+                }
+                Ok(WhenValue::Literal(StateValue::Number(value)))
+            }
+            _ => Err(ParseError::UnexpectedToken {
+                expected: "number, string, boolean, or state.key".into(),
                 found: self.peek(),
                 span: self.span(),
             }),

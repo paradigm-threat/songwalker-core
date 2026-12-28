@@ -20,6 +20,9 @@ pub enum Token {
     Semicolon,  // ;
     Comma,      // ,
     Eq,         // =
+    EqEq,       // ==
+    Neq,        // !=
+    Arrow,      // ->
     LParen,     // (
     RParen,     // )
     LBracket,   // [
@@ -76,6 +79,9 @@ pub fn token_to_string(token: &Token) -> String {
         Token::Semicolon => ";".into(),
         Token::Comma => ",".into(),
         Token::Eq => "=".into(),
+        Token::EqEq => "==".into(),
+        Token::Neq => "!=".into(),
+        Token::Arrow => "->".into(),
         Token::LParen => "(".into(),
         Token::RParen => ")".into(),
         Token::LBracket => "[".into(),

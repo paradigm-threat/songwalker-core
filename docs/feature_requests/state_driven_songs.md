@@ -1,8 +1,8 @@
 # Feature Request: State-Driven Songs and Dynamic Song Loading
 
-> **Status:** Requested  
-> **Dependent project:** game-walker (emulator host with SongWalker integration)  
-> **Not part of:** songwalker-core implementation roadmap (tracked separately)
+> **Status:** Host state callbacks and sample-clock playback are implemented in Core. Asset-as-instrument playback, compound conditions, and crossfades remain proposals.
+
+> **Dependent project:** game-walker (emulator host with SongWalker integration)
 
 ---
 
@@ -32,7 +32,39 @@ Without this feature, SongWalker cannot be driven by game state in real time.
 
 ---
 
-## Proposed Capabilities
+## Core integration
+
+Create a Rust `songwalker_core::realtime::RealtimeSession` with an `AudioEngine` or use
+the WebAssembly `RealtimeSession(source, sampleRate, presetsJson)` binding. In either
+case, the constructor source holds the policy and can also define a finite score with ID
+`default`. The host registers additional finite sources with `load_song` (`loadSong` in
+JavaScript). Resolve and load sample presets before registering songs that depend on them.
+
+```sw
+when state.mode == "hold" -> continue
+when state.zone in ["shore", "grove"] -> playSong("ambient")
+when state.song != prev(state.song) -> playSong(state.song)
+```
+
+- Send complete snapshots with `set_state` / `setState` between blocks. Snapshots are JSON
+  objects with string, number, boolean, or null values. A null or missing key is absent.
+  Comparisons preserve types. A song ID is a string or a number mapped to its decimal name.
+- Core checks the rules in source order. The first matching rule controls selection.
+  `continue` retains the active song and blocks lower-priority rules and
+  `play_song_if_changed` / `playSongIfChanged` for that snapshot. `prev` compares to the last
+  valid snapshot and requires the key in both snapshots. Invalid snapshots leave state intact.
+- Unregistered targets leave playback in place. Register all targets up front for transient
+  `prev` changes. A matching equality or membership rule can pick up a newly loaded target on
+  the next snapshot. A held target leaves the playhead alone. Explicit `play_song` / `playSong`
+  restarts the requested song.
+- A session with callbacks waits in silence at frame zero until a song is selected.
+  A plain constructor score starts immediately. `process_block` / `processBlock` fills each
+  mono block and pads with silence once the score ends. WASM limits individual blocks to
+  4,096 frames. Beat waits, seeks, voices, and effects use Core's existing renderer.
+- Use a standard finite score or package for ordinary playback. A policy source with top-level
+  callbacks requires the realtime API. The host owns asset loading and state delivery.
+
+## Original proposal
 
 ### 1. Songs as instruments
 

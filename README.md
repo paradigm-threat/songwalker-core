@@ -180,6 +180,13 @@ String shorthand is also supported: `track.instrument = 'square';`
 - The score package stores resolved timing, notes, and resource references. The browser and native cursor can synthesize bounded PCM blocks. A seek restores sounding notes and effects from the nearest retained cursor checkpoint, or replays from zero.
 - The CLI can serve an oscillator-only `.sw` or packaged score as an M3U source. A Music receiver may fetch a WAV byte range, which the host synthesizes on demand. The source does not require a pre-rendered audio file.
 
+## State-driven playback
+
+Native and WebAssembly hosts can use a realtime session to select among preloaded scores
+with top-level `when` callbacks. Playback starts when the host supplies a matching state
+snapshot and uses the same renderer as finite scores. See the
+[realtime host integration](docs/feature_requests/state_driven_songs.md#core-integration).
+
 ## Architecture
 
 The entire audio pipeline runs in Rust:
