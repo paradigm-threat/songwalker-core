@@ -221,6 +221,9 @@ pub struct ZonePitch {
     /// Fine tune offset in cents (-100 to +100).
     #[serde(rename = "fineTuneCents")]
     pub fine_tune_cents: f64,
+    /// Original sample speed regardless of trigger note and song tuning.
+    #[serde(default, rename = "fixedPitch", skip_serializing_if = "std::ops::Not::not")]
+    pub fixed_pitch: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -694,6 +697,7 @@ mod tests {
                             pitch: ZonePitch {
                                 root_note: 48,
                                 fine_tune_cents: 0.0,
+                    fixed_pitch: false,
                             },
                             sample_rate: 44100,
                             r#loop: Some(LoopPoints {
@@ -712,6 +716,7 @@ mod tests {
                             pitch: ZonePitch {
                                 root_note: 72,
                                 fine_tune_cents: 0.0,
+                    fixed_pitch: false,
                             },
                             sample_rate: 44100,
                             r#loop: None,

@@ -78,6 +78,7 @@ pub struct LoadedZone {
     pub key_range_high: u8,
     pub root_note: u8,
     pub fine_tune_cents: f64,
+    pub fixed_pitch: bool,
     pub sample_rate: u32,
     pub loop_start: Option<u64>,
     pub loop_end: Option<u64>,
@@ -92,6 +93,7 @@ impl LoadedZone {
             key_range_high: zone.key_range.high,
             root_note: zone.pitch.root_note,
             fine_tune_cents: zone.pitch.fine_tune_cents,
+            fixed_pitch: zone.pitch.fixed_pitch,
             sample_rate: zone.sample_rate,
             loop_start: zone.r#loop.as_ref().map(|l| l.start),
             loop_end: zone.r#loop.as_ref().map(|l| l.end),
@@ -286,12 +288,16 @@ impl SamplerVoice {
         engine_sample_rate: f64,
     ) -> Self {
         // Calculate playback rate from pitch
-        let pitch_rate = sample_playback_rate(
-            midi_note,
-            zone.root_note,
-            zone.fine_tune_cents,
-            tuning_pitch,
-        );
+        let pitch_rate = if zone.fixed_pitch {
+            1.0
+        } else {
+            sample_playback_rate(
+                midi_note,
+                zone.root_note,
+                zone.fine_tune_cents,
+                tuning_pitch,
+            )
+        };
 
         // Sample rate conversion factor
         let sr_ratio = zone.sample_rate as f64 / engine_sample_rate;
@@ -391,11 +397,23 @@ mod tests {
             key_range_low: 0,
             key_range_high: 127,
             root_note: 69, // A4
-            fine_tune_cents: 0.0,
+            fine_tune_cents: 0.0, fixed_pitch: false,
             sample_rate: 44100,
             loop_start: None,
             loop_end: None,
             buffer: make_test_buffer(),
+        }
+    }
+
+    #[test]
+    fn fixed_pitch_ignores_trigger_and_song_tuning() {
+        let mut zone = make_test_zone();
+        zone.fixed_pitch = true;
+        zone.fine_tune_cents = -15.0;
+        let mut reference = SamplerVoice::new(&zone, 69, 1.0, 440.0, 44100.0);
+        let mut alternate = SamplerVoice::new(&zone, 42, 1.0, 432.0, 44100.0);
+        for _ in 0..2048 {
+            assert_eq!(reference.next_sample(), alternate.next_sample());
         }
     }
 

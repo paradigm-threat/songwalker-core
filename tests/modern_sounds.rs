@@ -6,7 +6,7 @@ const A4: f64 = 432.0;
 
 fn score(properties: &str, song_fx: &str) -> SongPackage {
     SongPackage::compile(&format!(
-        "song.timing = \"explicit\"; track.tuningPitch = {A4}; track.beatsPerMinute = 90;
+        "song.tuningPitch = {A4}; song.beatsPerMinute = 90;
         {song_fx}
         const tone = Oscillator({{ gain: 0.35, attack: 0.005, sustain: 0.9, release: 0.12, {properties} }});
         phrase(); track phrase() {{ track.instrument = tone; A4*85@1.5 2 }}"
@@ -74,7 +74,7 @@ fn filters_attenuate_harmonics_and_delay_follows_song_tempo() {
     let harmonic = |samples: &[f64]| partial_level(&samples[12000..24000], A4 * 3.0, 48_000.0);
     assert!(harmonic(&filtered) < harmonic(&dry) * 0.25);
 
-    let pulse = SongPackage::compile("track.beatsPerMinute = 90; song.delayMix = 1; song.delayBeats = 0.5;
+    let pulse = SongPackage::compile("song.beatsPerMinute = 90; song.delayMix = 1; song.delayBeats = 0.5;
         song.delayFeedback = 0; const short = Oscillator({attack: 0.001, release: 0.005});
         pulse(); track pulse() { track.instrument = short; A4@0.025 2 }").unwrap();
     let output = engine.render(pulse.score());
@@ -92,7 +92,7 @@ fn malformed_partial_and_effect_values_are_rejected() {
     ] {
         assert!(SongPackage::compile(&format!("const instrument = Oscillator({{{config}}});")).is_err(), "{config}");
     }
-    assert!(SongPackage::compile("track.beatsPerMinute = 6; song.delayBeats = 2;").is_err());
+    assert!(SongPackage::compile("song.beatsPerMinute = 6; song.delayBeats = 2;").is_err());
 }
 
 #[test]

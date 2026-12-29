@@ -69,6 +69,7 @@ mod tests {
                     instrument: InstrumentConfig::default(),
                     source_start: 0,
                     source_end: 0,
+                    state: None,
                 },
             }],
             total_beats: 1.0,
@@ -112,7 +113,7 @@ mod tests {
     fn full_pipeline_parse_compile_render() {
         // End-to-end test: parse SW source, compile, render to WAV
         let source = r#"
-track.beatsPerMinute = 120;
+song.beatsPerMinute = 120;
 riff();
 
 track riff() {

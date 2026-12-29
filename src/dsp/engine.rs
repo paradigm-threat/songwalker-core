@@ -7,7 +7,8 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
-use crate::compiler::{EditorOrigin, EndMode, EventKind, EventList, InstrumentConfig, TrackEffects};
+use crate::compiler::{EditorOrigin, Effect, EndMode, EventKind, EventList, InstrumentConfig};
+use super::automation::Automation;
 
 use super::chorus::Chorus;
 use super::composite::{CompositeInstrument, CompositeVoice};
@@ -174,10 +175,18 @@ struct ScheduledNote {
     /// Sample offset when the note should be released (gate off).
     release_sample: usize,
     frequency: f64,
+    tuning_pitch: f64,
+    gain: f64,
     velocity: f64,
     /// Instrument configuration for this note.
     instrument: InstrumentConfig,
     route: VoiceRoute,
+}
+
+#[derive(Clone)]
+enum OrderedProcessor {
+    Delay(Delay),
+    Reverb(Reverb),
 }
 
 #[derive(Clone, Copy, Default, PartialEq)]
@@ -218,6 +227,7 @@ impl MonitorMix {
 struct RoutedVoice {
     voice: ActiveVoice,
     route: VoiceRoute,
+    note_gain: f64,
     gain: f64,
     target: f64,
     ramp_frames: usize,
@@ -353,11 +363,12 @@ struct StreamEffects {
     delay: Option<Delay>,
     reverb: Option<Reverb>,
     compressor: Option<Compressor>,
+    ordered: Vec<OrderedProcessor>,
 }
 
 impl StreamEffects {
     fn for_score(score: &EventList, rate: f64, bpm: f64, room: Option<ReverbConfig>) -> Option<Self> {
-        let mut effects = Self { chorus: None, delay: None, reverb: None, compressor: None };
+        let mut effects = Self { chorus: None, delay: None, reverb: None, compressor: None, ordered: Vec::new() };
         let mut delay_mix = 0.0;
         let mut delay_seconds = 0.25;
         let mut delay_feedback = 0.25;
@@ -398,16 +409,14 @@ impl StreamEffects {
         }
     }
 
-    fn for_track(settings: &TrackEffects, rate: f64, bpm: f64) -> Self {
-        let mix = settings.delay_mix.unwrap_or(0.0);
-        let seconds = settings.delay_beats.map_or(0.25, |beats| beats * 60.0 / bpm).clamp(0.001, 2.0);
-        let room = settings.room_mix.unwrap_or(0.0);
-        Self {
-            chorus: None,
-            delay: (mix > 0.0).then(|| Delay::with_params(rate, seconds, seconds, settings.delay_feedback.unwrap_or(0.25), mix)),
-            reverb: (room > 0.0).then(|| Reverb::with_params(rate, 0.5, 0.5, room)),
-            compressor: None,
-        }
+    fn for_route(effects: &[Effect], rate: f64) -> Self {
+        let ordered = effects.iter().map(|effect| match *effect {
+            Effect::Delay { seconds, feedback, mix } => OrderedProcessor::Delay(
+                Delay::with_params(rate, seconds, seconds, feedback, mix)),
+            Effect::Reverb { room_size, damping, mix } => OrderedProcessor::Reverb(
+                Reverb::with_params(rate, room_size, damping, mix)),
+        }).collect();
+        Self { chorus: None, delay: None, reverb: None, compressor: None, ordered }
     }
 
     fn process(&mut self, left: f32, right: f32) -> (f32, f32) {
@@ -416,6 +425,12 @@ impl StreamEffects {
         if let Some(delay) = &mut self.delay { frame = delay.process(frame.0, frame.1); }
         if let Some(reverb) = &mut self.reverb { frame = reverb.process(frame.0, frame.1); }
         if let Some(compressor) = &mut self.compressor { frame = compressor.process(frame.0, frame.1); }
+        for effect in &mut self.ordered {
+            frame = match effect {
+                OrderedProcessor::Delay(delay) => delay.process(frame.0, frame.1),
+                OrderedProcessor::Reverb(reverb) => reverb.process(frame.0, frame.1),
+            };
+        }
         frame
     }
 
@@ -424,6 +439,12 @@ impl StreamEffects {
         if let Some(delay) = &mut self.delay { delay.clear(); }
         if let Some(reverb) = &mut self.reverb { reverb.clear(); }
         if let Some(compressor) = &mut self.compressor { compressor.clear(); }
+        for effect in &mut self.ordered {
+            match effect {
+                OrderedProcessor::Delay(delay) => delay.clear(),
+                OrderedProcessor::Reverb(reverb) => reverb.clear(),
+            }
+        }
     }
 
     fn has_tail(&self) -> bool {
@@ -445,7 +466,8 @@ pub struct RenderCursor {
     mixer: Mixer,
     effects: Option<StreamEffects>,
     effect_settings: Vec<(String, String)>,
-    track_effect_settings: Vec<(String, TrackEffects)>,
+    automation: Option<Automation>,
+    ordered_effect_settings: Vec<(u32, Vec<Effect>)>,
     track_effects: Vec<StreamEffects>,
     track_inputs: Vec<[f64; RenderCursor::BLOCK_SIZE]>,
     checkpoints: VecDeque<RenderCheckpoint>,
@@ -459,6 +481,7 @@ struct RenderCheckpoint {
     next_note: usize,
     voices: Vec<RoutedVoice>,
     effects: Option<StreamEffects>,
+    automation: Option<Automation>,
     track_effects: Vec<StreamEffects>,
 }
 
@@ -493,11 +516,14 @@ impl RenderCursor {
                 if note.start_sample > self.position {
                     break;
                 }
-                if self.voices.len() < self.engine.max_voices {
-                    let gain = self.monitor_mix.gain(note.route);
+                if self.voices.len() < self.engine.max_voices
+                    && let Some(voice) = self.engine.start_voice(note)
+                {
+                    let gain = self.monitor_mix.gain(note.route) * note.gain;
                     self.voices.push(RoutedVoice {
-                        voice: self.engine.start_voice(note, self.tuning_pitch),
+                        voice,
                         route: note.route,
+                        note_gain: note.gain,
                         gain, target: gain, ramp_frames: 0,
                     });
                 }
@@ -510,6 +536,9 @@ impl RenderCursor {
             let mut end = target
                 .min(self.position.saturating_add(Self::BLOCK_SIZE))
                 .min(next_checkpoint);
+            if let Some(next_write) = self.automation.as_mut().and_then(|state| state.advance(self.position)) {
+                end = end.min(next_write);
+            }
             if let Some(note) = self.scheduled.get(self.next_note) {
                 end = end.min(note.start_sample);
             }
@@ -541,13 +570,20 @@ impl RenderCursor {
             let range = self.position - start..end - start;
             if self.track_effects.is_empty() {
                 self.mixer.write_output(&mut output[range.clone()]);
-                if let Some(effects) = &mut self.effects {
+                if self.effects.is_some() || self.automation.is_some() {
                     for index in range {
-                        let mono = output[index] as f32;
-                        let (wet_left, wet_right) = effects.process(mono, mono);
-                        output[index] = f64::from(wet_left);
+                        let mono = output[index];
+                        let (left, right_sample) = if let Some(effects) = &mut self.effects {
+                            let (left, right) = effects.process(mono as f32, mono as f32);
+                            (f64::from(left), f64::from(right))
+                        } else {
+                            (mono, mono)
+                        };
+                        let (left, right_sample) = self.automation.as_mut().map_or((left, right_sample),
+                            |state| state.process((left, right_sample)));
+                        output[index] = left;
                         if let Some(right) = right.as_deref_mut() {
-                            right[index] = f64::from(wet_right);
+                            right[index] = right_sample;
                         }
                     }
                 } else if let Some(right) = right.as_deref_mut() {
@@ -570,6 +606,9 @@ impl RenderCursor {
                         let (wet_left, wet_right) = effects.process(left_sample as f32, right_sample as f32);
                         left_sample = f64::from(wet_left);
                         right_sample = f64::from(wet_right);
+                    }
+                    if let Some(state) = &mut self.automation {
+                        (left_sample, right_sample) = state.process((left_sample, right_sample));
                     }
                     output[destination] = left_sample;
                     if let Some(right) = right.as_deref_mut() {
@@ -606,6 +645,7 @@ impl RenderCursor {
             next_note: self.next_note,
             voices: self.voices.clone(),
             effects: self.effects.clone(),
+            automation: self.automation.clone(),
             track_effects: self.track_effects.clone(),
         }
     }
@@ -642,7 +682,11 @@ impl RenderCursor {
             mixer: Mixer::new(),
             effects,
             effect_settings: self.effect_settings.clone(),
-            track_effect_settings: self.track_effect_settings.clone(),
+            automation: self.automation.clone().map(|mut state| {
+                state.reset();
+                state
+            }),
+            ordered_effect_settings: self.ordered_effect_settings.clone(),
             track_effects,
             track_inputs: vec![[0.0; Self::BLOCK_SIZE]; self.track_inputs.len()],
             checkpoints: VecDeque::new(),
@@ -659,9 +703,15 @@ impl RenderCursor {
     }
 
     pub(crate) fn reuse_earlier_state(&mut self, previous: &Self, target: usize) {
+        let automation_matches = match (&self.automation, &previous.automation) {
+            (Some(current), Some(previous)) => current.matches(previous),
+            (None, None) => true,
+            _ => false,
+        };
         if self.monitor_mix != previous.monitor_mix || self.tuning_pitch != previous.tuning_pitch
             || self.effect_settings != previous.effect_settings
-            || self.track_effect_settings != previous.track_effect_settings
+            || self.ordered_effect_settings != previous.ordered_effect_settings
+            || !automation_matches
         {
             return;
         }
@@ -685,6 +735,7 @@ impl RenderCursor {
         self.next_note = saved.next_note;
         self.voices.clone_from(&saved.voices);
         self.effects.clone_from(&saved.effects);
+        self.automation.clone_from(&saved.automation);
         self.track_effects.clone_from(&saved.track_effects);
     }
 
@@ -710,7 +761,7 @@ impl RenderCursor {
         self.checkpoints.clear();
         self.loop_checkpoint = None;
         for voice in &mut self.voices {
-            voice.target = self.monitor_mix.gain(voice.route);
+            voice.target = self.monitor_mix.gain(voice.route) * voice.note_gain;
             voice.ramp_frames = (self.engine.sample_rate * 0.005).ceil() as usize;
         }
     }
@@ -737,6 +788,7 @@ impl RenderCursor {
             self.next_note = saved.next_note;
             self.voices.clone_from(&saved.voices);
             self.effects.clone_from(&saved.effects);
+            self.automation.clone_from(&saved.automation);
             self.track_effects.clone_from(&saved.track_effects);
         } else if self.position > position {
             self.position = 0;
@@ -744,6 +796,9 @@ impl RenderCursor {
             self.voices.clear();
             if let Some(effects) = &mut self.effects {
                 effects.clear();
+            }
+            if let Some(state) = &mut self.automation {
+                state.reset();
             }
             for effects in &mut self.track_effects { effects.clear(); }
         }
@@ -838,17 +893,16 @@ impl AudioEngine {
             (seconds * self.sample_rate) as usize
         };
 
-        let track_effect_settings: Vec<_> = event_list.events.iter().filter_map(|event| {
-            let EventKind::TrackEffects(settings) = &event.kind else { return None };
-            if settings.delay_mix.unwrap_or(0.0) <= 0.0 && settings.room_mix.unwrap_or(0.0) <= 0.0 {
-                return None;
-            }
-            Some((event.track_name.clone()?, settings.clone()))
+        let mut track_effects = Vec::new();
+        let ordered_effect_settings: Vec<_> = event_list.events.iter().filter_map(|event| match &event.kind {
+            EventKind::EffectRoute { id, effects } => Some((*id, effects.clone())),
+            _ => None,
         }).collect();
-        let track_buses: HashMap<_, _> = track_effect_settings.iter().enumerate()
-            .map(|(index, (name, _))| (name.as_str(), index)).collect();
-        let track_effects: Vec<_> = track_effect_settings.iter()
-            .map(|(_, settings)| StreamEffects::for_track(settings, self.sample_rate, bpm)).collect();
+        let mut ordered_buses = HashMap::new();
+        for (id, effects) in &ordered_effect_settings {
+            ordered_buses.insert(*id, track_effects.len());
+            track_effects.push(StreamEffects::for_route(effects, self.sample_rate));
+        }
         let track_inputs = vec![[0.0; RenderCursor::BLOCK_SIZE]; track_effects.len()];
 
         // Collect note events with their sample timings
@@ -859,10 +913,12 @@ impl AudioEngine {
                 velocity,
                 gate,
                 instrument,
+                state,
                 ..
             } = &evt.kind
             {
-                if let Some(freq) = note_to_frequency_with_tuning(pitch, tuning_pitch) {
+                let note_tuning = state.as_ref().map_or(tuning_pitch, |state| state.tuning_pitch);
+                if let Some(freq) = note_to_frequency_with_tuning(pitch, note_tuning) {
                     let start = {
                         let s = evt.time * 60.0 / bpm;
                         (s * self.sample_rate) as usize
@@ -873,12 +929,17 @@ impl AudioEngine {
                         start_sample: start,
                         release_sample: release,
                         frequency: freq,
+                        tuning_pitch: note_tuning,
+                        gain: state.as_ref().map_or(1.0, |state| state.gain),
                         velocity: *velocity / 127.0,
                         instrument: instrument.clone(),
                         route: VoiceRoute {
                             placement: origins.get(index).and_then(|origin| origin.placement),
                             instrument: origins.get(index).and_then(|origin| origin.instrument),
-                            effects: evt.track_name.as_deref().and_then(|track| track_buses.get(track)).copied(),
+                            effects: match state {
+                                Some(state) => state.effect_route.and_then(|id| ordered_buses.get(&id)).copied(),
+                                None => None,
+                            },
                         },
                     });
                 }
@@ -890,21 +951,25 @@ impl AudioEngine {
 
         // Compute total output length based on EndMode
         let effects = StreamEffects::for_score(event_list, self.sample_rate, timing.bpm, room);
+        let automation = Automation::prepare(event_list, self.sample_rate, bpm, room.is_some());
         let effect_settings = event_list.events.iter().filter_map(|event| {
             let EventKind::SetProperty { target, value } = &event.kind else { return None; };
             target.starts_with("song.").then(|| (target.clone(), value.clone()))
         }).collect();
-        let tail_seconds = track_effect_settings.iter().fold(
-            if effects.as_ref().is_some_and(StreamEffects::has_tail) { 1.5_f64 } else { 0.5_f64 },
-            |tail, (_, settings)| {
-                if settings.delay_mix.unwrap_or(0.0) <= 0.0 { return tail.max(1.5); }
-                let delay = settings.delay_beats.map_or(0.25, |beats| beats * 60.0 / bpm);
-                let feedback = settings.delay_feedback.unwrap_or(0.25);
-                let repeats = (0.001_f64.ln() / feedback.ln()).ceil() + 1.0;
-                tail.max(1.5).max((delay * repeats).min(8.0))
-            },
-        );
-        let effects_tail_samples = (tail_seconds * self.sample_rate) as usize;
+        let tail_seconds: f64 = if effects.as_ref().is_some_and(StreamEffects::has_tail) { 1.5 } else { 0.5 };
+        let tail_seconds = ordered_effect_settings.iter().fold(tail_seconds, |tail, (_, effects)| {
+            let route_tail: f64 = effects.iter().map(|effect| match *effect {
+                Effect::Delay { seconds, feedback, mix } if mix > 0.0 => {
+                    let repeats = (0.001_f64.ln() / feedback.ln()).ceil() + 1.0;
+                    (seconds * repeats).min(8.0)
+                }
+                Effect::Reverb { mix, .. } if mix > 0.0 => 1.5,
+                _ => 0.0,
+            }).sum();
+            tail.max(route_tail.min(8.0))
+        });
+        let effects_tail_samples = (tail_seconds.max(automation.as_ref().map_or(0.0, Automation::tail_seconds))
+            * self.sample_rate) as usize;
 
         let total_samples = match event_list.end_mode {
             EndMode::Gate => {
@@ -954,7 +1019,8 @@ impl AudioEngine {
             mixer: Mixer::new(),
             effects,
             effect_settings,
-            track_effect_settings,
+            automation,
+            ordered_effect_settings,
             track_effects,
             track_inputs,
             checkpoints: VecDeque::new(),
@@ -971,40 +1037,35 @@ impl AudioEngine {
         }
     }
 
-    fn start_voice(&self, note: &ScheduledNote, tuning_pitch: f64) -> ActiveVoice {
+    fn start_voice(&self, note: &ScheduledNote) -> Option<ActiveVoice> {
         if let Some(preset) = note
             .instrument
             .preset_ref
             .as_ref()
             .and_then(|name| self.preset_registry.get(name))
         {
-            let midi_note = note_to_midi_from_freq(note.frequency, tuning_pitch);
-            match preset.as_ref() {
-                RegisteredPreset::Sampler(sampler) => {
-                    if let Some(mut voice) = sampler.start_voice(
-                        midi_note, note.velocity, tuning_pitch, self.sample_rate
-                    ) {
-                        voice.release_sample = note.release_sample;
-                        return ActiveVoice::Sampler(voice);
-                    }
-                }
+            let midi_note = note_to_midi_from_freq(note.frequency, note.tuning_pitch);
+            return match preset.as_ref() {
+                RegisteredPreset::Sampler(sampler) => sampler.start_voice(
+                    midi_note, note.velocity, note.tuning_pitch, self.sample_rate
+                ).map(|mut voice| {
+                    voice.release_sample = note.release_sample;
+                    ActiveVoice::Sampler(voice)
+                }),
                 RegisteredPreset::Composite(composite) => {
                     let voices = composite.trigger_note(
-                        midi_note,
-                        note.velocity,
-                        tuning_pitch,
-                        self.sample_rate,
+                        midi_note, note.velocity, note.tuning_pitch, self.sample_rate,
                     );
-                    if !voices.is_empty() {
-                        return ActiveVoice::Composite(voices, note.release_sample);
-                    }
+                    (!voices.is_empty()).then_some(ActiveVoice::Composite(voices, note.release_sample))
                 }
-            }
+            };
         }
+        // A loaded preset with no matching zone is intentionally silent.
+        // Preserve the oscillator fallback when the preset itself is missing.
         let mut voice = Voice::with_config(self.sample_rate, &note.instrument);
         voice.release_sample = note.release_sample;
         voice.note_on(note.frequency, note.velocity);
-        ActiveVoice::Oscillator(voice)
+        Some(ActiveVoice::Oscillator(voice))
     }
 
     /// Render to stereo f32 samples with optional master effects.
@@ -1101,7 +1162,7 @@ impl AudioEngine {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::compiler::{EndMode, Event, EventKind, EventList, InstrumentConfig, TrackEffects};
+    use crate::compiler::{EndMode, Event, EventKind, EventList, InstrumentConfig};
 
     fn make_simple_song() -> EventList {
         EventList {
@@ -1110,7 +1171,7 @@ mod tests {
                     time: 0.0,
                     track_name: None,
                     kind: EventKind::SetProperty {
-                        target: "track.beatsPerMinute".to_string(),
+                        target: "song.beatsPerMinute".to_string(),
                         value: "120".to_string(),
                     },
                 },
@@ -1124,6 +1185,7 @@ mod tests {
                         instrument: InstrumentConfig::default(),
                         source_start: 0,
                         source_end: 0,
+                        state: None,
                     },
                 },
                 Event {
@@ -1136,6 +1198,7 @@ mod tests {
                         instrument: InstrumentConfig::default(),
                         source_start: 0,
                         source_end: 0,
+                        state: None,
                     },
                 },
             ],
@@ -1285,7 +1348,7 @@ mod tests {
                     time: 0.0,
                     track_name: None,
                     kind: EventKind::SetProperty {
-                        target: "track.beatsPerMinute".to_string(),
+                        target: "song.beatsPerMinute".to_string(),
                         value: "120".to_string(),
                     },
                 },
@@ -1293,7 +1356,7 @@ mod tests {
                     time: 0.0,
                     track_name: None,
                     kind: EventKind::SetProperty {
-                        target: "track.tuningPitch".to_string(),
+                        target: "song.tuningPitch".to_string(),
                         value: "432".to_string(),
                     },
                 },
@@ -1307,6 +1370,7 @@ mod tests {
                         instrument: InstrumentConfig::default(),
                         source_start: 0,
                         source_end: 0,
+                        state: None,
                     },
                 },
             ],
@@ -1389,6 +1453,7 @@ mod tests {
                     instrument: InstrumentConfig::default(),
                     source_start: 0,
                     source_end: 0,
+                    state: None,
                 },
             }],
             total_beats: 1.0,
@@ -1406,6 +1471,7 @@ mod tests {
                     instrument: InstrumentConfig::default(),
                     source_start: 0,
                     source_end: 0,
+                    state: None,
                 },
             }],
             total_beats: 1.0,
@@ -1436,7 +1502,7 @@ mod tests {
                     time: 0.0,
                     track_name: None,
                     kind: EventKind::SetProperty {
-                        target: "track.beatsPerMinute".to_string(),
+                        target: "song.beatsPerMinute".to_string(),
                         value: "120".to_string(),
                     },
                 },
@@ -1450,6 +1516,7 @@ mod tests {
                         instrument: InstrumentConfig::default(),
                         source_start: 0,
                         source_end: 0,
+                        state: None,
                     },
                 },
             ],
@@ -1493,7 +1560,7 @@ mod tests {
             key_range_low: 0,
             key_range_high: 127,
             root_note: 69, // A4
-            fine_tune_cents: 0.0,
+            fine_tune_cents: 0.0, fixed_pitch: false,
             sample_rate: sample_rate as u32,
             loop_start: None,
             loop_end: None,
@@ -1509,7 +1576,7 @@ mod tests {
                     time: 0.0,
                     track_name: None,
                     kind: EventKind::SetProperty {
-                        target: "track.beatsPerMinute".to_string(),
+                        target: "song.beatsPerMinute".to_string(),
                         value: "120".to_string(),
                     },
                 },
@@ -1526,6 +1593,7 @@ mod tests {
                         },
                         source_start: 0,
                         source_end: 0,
+                        state: None,
                     },
                 },
             ],
@@ -1560,6 +1628,7 @@ mod tests {
                     },
                     source_start: 0,
                     source_end: 0,
+                    state: None,
                 },
             }],
             total_beats: 1.0,
@@ -1599,7 +1668,7 @@ mod tests {
                 key_range_low: 0,
                 key_range_high: 127,
                 root_note: 69,
-                fine_tune_cents: 0.0,
+                fine_tune_cents: 0.0, fixed_pitch: false,
                 sample_rate: sample_rate as u32,
                 loop_start: None,
                 loop_end: None,
@@ -1631,6 +1700,7 @@ mod tests {
                     },
                     source_start: 0,
                     source_end: 0,
+                    state: None,
                 },
             }],
             total_beats: 1.0,
@@ -1688,6 +1758,7 @@ mod tests {
                     },
                     source_start: 0,
                     source_end: 0,
+                    state: None,
                 },
             }],
             total_beats: 1.0,
@@ -1726,7 +1797,7 @@ mod tests {
                 key_range_low: low,
                 key_range_high: high,
                 root_note: root,
-                fine_tune_cents: 0.0,
+                fine_tune_cents: 0.0, fixed_pitch: false,
                 sample_rate: sample_rate as u32,
                 loop_start: None,
                 loop_end: None,
@@ -1759,6 +1830,7 @@ mod tests {
                     },
                     source_start: 0,
                     source_end: 0,
+                    state: None,
                 },
             }],
             total_beats: 1.0,

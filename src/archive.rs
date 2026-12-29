@@ -182,7 +182,7 @@ impl Archive {
     pub fn playback_source(&self, entry_source: Option<&str>) -> Result<String, String> {
         let mut chain = Vec::new();
         let mut output = String::new();
-        self.expand(&self.manifest.entry, entry_source, &mut chain, &mut output, None)?;
+        self.expand(&self.manifest.entry, entry_source, &mut chain, &mut output)?;
         Ok(output)
     }
 
@@ -192,7 +192,6 @@ impl Archive {
         override_source: Option<&str>,
         chain: &mut Vec<String>,
         output: &mut String,
-        parent_timing: Option<bool>,
     ) -> Result<(), String> {
         if chain.len() == MAX_INCLUDE_DEPTH || chain.iter().any(|part| part == path) {
             return Err(format!(
@@ -205,19 +204,8 @@ impl Archive {
         };
         chain.push(path.to_owned());
         let program = crate::parse(&source).map_err(|error| format!("{path}: {error}"))?;
-        program.validate_timing().map_err(|error| format!("{path}: {error}"))?;
-        let explicit = program.explicit_timing();
-        if parent_timing.is_some_and(|expected| expected != explicit) {
-            return Err(format!("{path}: Included source must use the same timing format as the entry song"));
-        }
         let mut cursor = 0;
         for statement in &program.statements {
-            if parent_timing.is_some() && matches!(statement, Statement::Assignment { target, .. } if target == "song.timing") {
-                let (start, end) = statement.span();
-                append_source(output, &source[cursor..start])?;
-                cursor = after_statement(&source, end);
-                continue;
-            }
             let Statement::TrackCall {
                 name,
                 args,
@@ -247,7 +235,7 @@ impl Archive {
                 Some((directory, _)) => format!("{directory}/{child}"),
                 None => child.to_owned(),
             };
-            self.expand(&resolved, None, chain, output, Some(explicit))?;
+            self.expand(&resolved, None, chain, output)?;
             append_source(output, "\n")?;
             cursor = after_statement(&source, end);
         }
@@ -349,11 +337,6 @@ impl Builder {
         let program = crate::parse(&source).map_err(|error| error.to_string())?;
         crate::compiler::compile_for_editor(&program)?;
         Ok(archive.bytes)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn finish_legacy_fixture(self) -> Result<Vec<u8>, String> {
-        Ok(self.encode()?.bytes)
     }
 
     fn encode(mut self) -> Result<Archive, String> {

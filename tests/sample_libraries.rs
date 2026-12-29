@@ -8,8 +8,8 @@ fn compiled_score_retains_pinned_libraries_and_reads_older_scores() {
         r#"
         library("Choir", "https://primary.test/index.json", "{DIGEST}", "https://mirror.test/index.json");
         const lead = loadPreset("Choir/Soft Voices");
-        track.beatsPerMinute = 72;
-        track.tuningPitch = 432;
+        song.beatsPerMinute = 72;
+        song.tuningPitch = 432;
         song.roomMix = 0.2;
         melody(lead);
         track melody(inst) {{ track.instrument = inst; A4@2 2 }}

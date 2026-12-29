@@ -5,7 +5,7 @@ use songwalker_core::{
 
 const SAMPLE_RATE: f64 = 8_000.0;
 const SCORE: &str = r#"
-track.beatsPerMinute = 120
+song.beatsPerMinute = 120
 const tone = Oscillator({type: 'sine', attack: 2, release: 4})
 voice(tone)
 track voice(inst) {
