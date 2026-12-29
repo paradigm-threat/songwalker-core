@@ -516,10 +516,12 @@ impl RenderCursor {
                 if note.start_sample > self.position {
                     break;
                 }
-                if self.voices.len() < self.engine.max_voices {
+                if self.voices.len() < self.engine.max_voices
+                    && let Some(voice) = self.engine.start_voice(note)
+                {
                     let gain = self.monitor_mix.gain(note.route) * note.gain;
                     self.voices.push(RoutedVoice {
-                        voice: self.engine.start_voice(note, note.tuning_pitch),
+                        voice,
                         route: note.route,
                         note_gain: note.gain,
                         gain, target: gain, ramp_frames: 0,
@@ -1035,40 +1037,35 @@ impl AudioEngine {
         }
     }
 
-    fn start_voice(&self, note: &ScheduledNote, tuning_pitch: f64) -> ActiveVoice {
+    fn start_voice(&self, note: &ScheduledNote) -> Option<ActiveVoice> {
         if let Some(preset) = note
             .instrument
             .preset_ref
             .as_ref()
             .and_then(|name| self.preset_registry.get(name))
         {
-            let midi_note = note_to_midi_from_freq(note.frequency, tuning_pitch);
-            match preset.as_ref() {
-                RegisteredPreset::Sampler(sampler) => {
-                    if let Some(mut voice) = sampler.start_voice(
-                        midi_note, note.velocity, tuning_pitch, self.sample_rate
-                    ) {
-                        voice.release_sample = note.release_sample;
-                        return ActiveVoice::Sampler(voice);
-                    }
-                }
+            let midi_note = note_to_midi_from_freq(note.frequency, note.tuning_pitch);
+            return match preset.as_ref() {
+                RegisteredPreset::Sampler(sampler) => sampler.start_voice(
+                    midi_note, note.velocity, note.tuning_pitch, self.sample_rate
+                ).map(|mut voice| {
+                    voice.release_sample = note.release_sample;
+                    ActiveVoice::Sampler(voice)
+                }),
                 RegisteredPreset::Composite(composite) => {
                     let voices = composite.trigger_note(
-                        midi_note,
-                        note.velocity,
-                        tuning_pitch,
-                        self.sample_rate,
+                        midi_note, note.velocity, note.tuning_pitch, self.sample_rate,
                     );
-                    if !voices.is_empty() {
-                        return ActiveVoice::Composite(voices, note.release_sample);
-                    }
+                    (!voices.is_empty()).then_some(ActiveVoice::Composite(voices, note.release_sample))
                 }
-            }
+            };
         }
+        // A loaded preset with no matching zone is intentionally silent.
+        // Preserve the oscillator fallback when the preset itself is missing.
         let mut voice = Voice::with_config(self.sample_rate, &note.instrument);
         voice.release_sample = note.release_sample;
         voice.note_on(note.frequency, note.velocity);
-        ActiveVoice::Oscillator(voice)
+        Some(ActiveVoice::Oscillator(voice))
     }
 
     /// Render to stereo f32 samples with optional master effects.
