@@ -19,6 +19,54 @@ pub struct PitchEstimate {
     pub is_noise: bool,
 }
 
+/// Analyze several short windows of decoded mono PCM. An estimate must
+/// survive the attack and agree across windows before it can suggest tuning.
+pub fn analyze_sample(samples: &[f32], sample_rate: u32) -> Option<PitchEstimate> {
+    if !(8_000..=96_000).contains(&sample_rate) {
+        return None;
+    }
+    // Keep enough samples per cycle for upper keyboard notes while bounding
+    // the difference calculation for high-rate imports.
+    let stride = (sample_rate as usize / 22_000).max(1);
+    let rate = sample_rate / stride as u32;
+    let window = (rate as usize / 9) * stride;
+    let high = (rate as f64 / 4.0).min(6_000.0);
+    if samples.len() < window {
+        return None;
+    }
+    let last = samples.len() - window;
+    let mut estimates = Vec::new();
+    for part in 0..5 {
+        let start = last * part / 4;
+        let window: Vec<f64> = samples[start..start + window]
+            .chunks_exact(stride)
+            .map(|chunk| chunk.iter().map(|sample| f64::from(*sample)).sum::<f64>() / stride as f64)
+            .collect();
+        let mean = window.iter().sum::<f64>() / window.len() as f64;
+        let energy = window.iter().map(|value| (value - mean).powi(2)).sum::<f64>() / window.len() as f64;
+        if !energy.is_finite() || energy < 1e-6 {
+            continue;
+        }
+        let estimate = detect_pitch(&window, rate, Some(32.0), Some(high));
+        if estimate.confidence >= 0.86 && estimate.frequency.is_finite() && estimate.frequency > 0.0 {
+            estimates.push(estimate);
+        }
+    }
+    if estimates.len() < 4 {
+        return None;
+    }
+    estimates.sort_by(|a, b| a.frequency.total_cmp(&b.frequency));
+    let mut center = estimates[estimates.len() / 2].clone();
+    let agreeing = estimates.iter().filter(|estimate|
+        (1200.0 * (estimate.frequency / center.frequency).log2()).abs() <= 24.0
+    ).count();
+    if agreeing < 4 {
+        return None;
+    }
+    center.confidence *= agreeing as f64 / 5.0;
+    Some(center)
+}
+
 /// Detect the fundamental frequency of a mono audio buffer.
 ///
 /// Uses a simplified YIN algorithm (autocorrelation + difference function).
@@ -113,20 +161,19 @@ pub fn detect_pitch(
         };
     }
 
-    // Step 4: Parabolic interpolation for sub-sample accuracy
-    let tau_refined = if best_tau > 0 && best_tau < window_size {
-        let alpha = cmnd[best_tau - 1];
-        let beta = cmnd[best_tau];
-        let gamma = cmnd[best_tau + 1];
-        let denom = alpha - 2.0 * beta + gamma;
-        if denom.abs() > 1e-12 {
-            best_tau as f64 + 0.5 * (alpha - gamma) / denom
-        } else {
-            best_tau as f64
+    // A short period rounded to a whole sample is especially sensitive to
+    // interpolation error. Refine around the fourth repeat when it is clear.
+    let mut tau_refined = interpolated_lag(&cmnd, best_tau);
+    if best_tau < 16 {
+        let repeated = (tau_refined * 4.0).round() as usize;
+        let low = repeated.saturating_sub(2).max(1);
+        let high = (repeated + 2).min(window_size.saturating_sub(1));
+        if let Some(lag) = (low..=high).min_by(|a, b| cmnd[*a].total_cmp(&cmnd[*b])) {
+            if cmnd[lag] < threshold {
+                tau_refined = interpolated_lag(&cmnd, lag) / 4.0;
+            }
         }
-    } else {
-        best_tau as f64
-    };
+    }
 
     let frequency = sr / tau_refined;
     let confidence = 1.0 - best_val;
@@ -141,6 +188,20 @@ pub fn detect_pitch(
         midi_note,
         fine_tune_cents,
         is_noise,
+    }
+}
+
+fn interpolated_lag(values: &[f64], center: usize) -> f64 {
+    let point = center as f64;
+    if center == 0 || center + 1 >= values.len() {
+        return point;
+    }
+    let (left, middle, right) = (values[center - 1], values[center], values[center + 1]);
+    let curvature = left - 2.0 * middle + right;
+    if curvature > 1e-12 {
+        point + (0.5 * (left - right) / curvature).clamp(-0.5, 0.5)
+    } else {
+        point
     }
 }
 
@@ -222,6 +283,45 @@ mod tests {
                 (2.0 * PI * freq * t).sin()
             })
             .collect()
+    }
+
+    #[test]
+    fn sample_analysis_finds_recorded_pitch_across_the_clip() {
+        let rate = 48_000;
+        let tone = (0..rate).map(|frame| {
+            if frame < rate / 8 { return 0.0; }
+            (std::f64::consts::TAU * 437.2 * f64::from(frame) / f64::from(rate)).sin() as f32 * 0.3
+        }).collect::<Vec<_>>();
+        let estimate = analyze_sample(&tone, rate).unwrap();
+        assert!((estimate.frequency - 437.2).abs() < 0.7);
+        assert_eq!(estimate.midi_note, 69);
+        assert!(estimate.fine_tune_cents < -8.0 && estimate.fine_tune_cents > -14.0);
+    }
+
+    #[test]
+    fn sample_analysis_keeps_high_notes_in_their_recorded_octave() {
+        for rate in [22_050, 44_100, 48_000, 96_000] {
+            for hz in [2093.0, 3322.4, 5168.5] {
+                let tone = (0..rate / 2).map(|frame| {
+                    (std::f64::consts::TAU * hz * f64::from(frame) / f64::from(rate)).sin() as f32 * 0.3
+                }).collect::<Vec<_>>();
+                let estimate = analyze_sample(&tone, rate).unwrap();
+                let error = (1200.0 * (estimate.frequency / hz).log2()).abs();
+                assert!(error < 35.0, "{rate} Hz decoder, {hz} Hz tone, measured {} Hz", estimate.frequency);
+            }
+        }
+    }
+
+    #[test]
+    fn sample_analysis_leaves_silence_short_hits_and_unstable_pitch_unset() {
+        let rate = 48_000;
+        assert!(analyze_sample(&vec![0.0; rate as usize], rate).is_none());
+        assert!(analyze_sample(&vec![0.3; rate as usize / 16], rate).is_none());
+        let changing = (0..rate).map(|frame| {
+            let freq = [190.0, 275.0, 348.0, 490.0, 710.0][(frame / (rate / 5)) as usize];
+            (std::f64::consts::TAU * freq * f64::from(frame) / f64::from(rate)).sin() as f32 * 0.3
+        }).collect::<Vec<_>>();
+        assert!(analyze_sample(&changing, rate).is_none());
     }
 
     #[test]

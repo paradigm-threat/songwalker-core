@@ -191,6 +191,14 @@ pub fn render_song_samples(source: &str, sample_rate: u32) -> Result<Vec<f32>, J
     render_song_samples_with_presets(source, sample_rate, "[]")
 }
 
+/// Return measured Hz, MIDI root, recorded cents offset, and confidence.
+#[wasm_bindgen]
+pub fn analyze_sample_pitch(samples: &[f32], sample_rate: u32) -> Vec<f64> {
+    dsp::tuner::analyze_sample(samples, sample_rate).map_or_else(Vec::new, |pitch|
+        vec![pitch.frequency, f64::from(pitch.midi_note), pitch.fine_tune_cents, pitch.confidence]
+    )
+}
+
 /// A loaded preset zone transferred from JS → WASM.
 #[derive(serde::Deserialize, Clone)]
 struct WasmLoadedZone {
@@ -202,6 +210,8 @@ struct WasmLoadedZone {
     root_note: u8,
     #[serde(rename = "fineTuneCents")]
     fine_tune_cents: f64,
+    #[serde(default, rename = "fixedPitch")]
+    fixed_pitch: bool,
     #[serde(rename = "sampleRate")]
     sample_rate: u32,
     #[serde(rename = "loopStart")]
@@ -301,6 +311,7 @@ fn build_sampler_from_zones(zones: &[WasmLoadedZone], is_drum_kit: bool) -> dsp:
             key_range_high: z.key_range_high,
             root_note: z.root_note,
             fine_tune_cents: z.fine_tune_cents,
+            fixed_pitch: z.fixed_pitch,
             sample_rate: z.sample_rate,
             loop_start: z.loop_start,
             loop_end: z.loop_end,

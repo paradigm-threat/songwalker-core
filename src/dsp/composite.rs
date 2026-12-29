@@ -213,7 +213,7 @@ mod tests {
             key_range_low: low,
             key_range_high: high,
             root_note: root,
-            fine_tune_cents: 0.0,
+            fine_tune_cents: 0.0, fixed_pitch: false,
             sample_rate: 44100,
             loop_start: None,
             loop_end: None,
