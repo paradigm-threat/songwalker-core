@@ -337,6 +337,7 @@ fn prepare_vocals(notes: &mut [ScheduledNote], rate: f64) {
 
 #[derive(Clone)]
 enum OrderedProcessor {
+    Compressor(Compressor),
     Delay(Delay),
     Reverb(Reverb),
 }
@@ -543,11 +544,12 @@ struct StreamEffects {
     reverb: Option<Reverb>,
     compressor: Option<Compressor>,
     ordered: Vec<OrderedProcessor>,
+    stereo: bool,
 }
 
 impl StreamEffects {
     fn for_score(score: &EventList, rate: f64, bpm: f64, room: Option<ReverbConfig>) -> Option<Self> {
-        let mut effects = Self { chorus: None, delay: None, reverb: None, compressor: None, ordered: Vec::new() };
+        let mut effects = Self { chorus: None, delay: None, reverb: None, compressor: None, ordered: Vec::new(), stereo: false };
         let mut delay_mix = 0.0;
         let mut delay_seconds = 0.25;
         let mut delay_feedback = 0.25;
@@ -590,12 +592,14 @@ impl StreamEffects {
 
     fn for_route(effects: &[Effect], rate: f64) -> Self {
         let ordered = effects.iter().map(|effect| match *effect {
+            Effect::Compressor(settings) => OrderedProcessor::Compressor(settings.processor(rate)),
             Effect::Delay { seconds, feedback, mix } => OrderedProcessor::Delay(
                 Delay::with_params(rate, seconds, seconds, feedback, mix)),
             Effect::Reverb { room_size, damping, mix } => OrderedProcessor::Reverb(
                 Reverb::with_params(rate, room_size, damping, mix)),
         }).collect();
-        Self { chorus: None, delay: None, reverb: None, compressor: None, ordered }
+        let stereo = effects.iter().any(|effect| matches!(effect, Effect::Compressor(_)));
+        Self { chorus: None, delay: None, reverb: None, compressor: None, ordered, stereo }
     }
 
     fn process(&mut self, left: f32, right: f32) -> (f32, f32) {
@@ -606,6 +610,7 @@ impl StreamEffects {
         if let Some(compressor) = &mut self.compressor { frame = compressor.process(frame.0, frame.1); }
         for effect in &mut self.ordered {
             frame = match effect {
+                OrderedProcessor::Compressor(compressor) => compressor.process(frame.0, frame.1),
                 OrderedProcessor::Delay(delay) => delay.process(frame.0, frame.1),
                 OrderedProcessor::Reverb(reverb) => reverb.process(frame.0, frame.1),
             };
@@ -620,6 +625,7 @@ impl StreamEffects {
         if let Some(compressor) = &mut self.compressor { compressor.clear(); }
         for effect in &mut self.ordered {
             match effect {
+                OrderedProcessor::Compressor(compressor) => compressor.clear(),
                 OrderedProcessor::Delay(delay) => delay.clear(),
                 OrderedProcessor::Reverb(reverb) => reverb.clear(),
             }
@@ -634,6 +640,7 @@ impl StreamEffects {
 /// Stateful mono renderer for a finite event list. Output buffers are provided by the
 /// caller so pausing and continuing does not rebuild the voices or allocate an entire song.
 pub struct RenderCursor {
+    peak_limiter: Option<super::peak_limiter::PeakLimiter>,
     engine: AudioEngine,
     scheduled: Arc<[ScheduledNote]>,
     tuning_pitch: f64,
@@ -648,7 +655,7 @@ pub struct RenderCursor {
     automation: Option<Automation>,
     ordered_effect_settings: Vec<(u32, Vec<Effect>)>,
     track_effects: Vec<StreamEffects>,
-    track_inputs: Vec<[f64; RenderCursor::BLOCK_SIZE]>,
+    track_inputs: Vec<[(f64, f64); RenderCursor::BLOCK_SIZE]>,
     live_placements: HashSet<usize>,
     live_values: Vec<(TrackParameter, f64)>,
     checkpoints: VecDeque<RenderCheckpoint>,
@@ -658,6 +665,7 @@ pub struct RenderCursor {
 
 #[derive(Clone)]
 struct RenderCheckpoint {
+    peak_limiter: Option<super::peak_limiter::PeakLimiter>,
     position: usize,
     next_note: usize,
     voices: Vec<RoutedVoice>,
@@ -666,12 +674,22 @@ struct RenderCheckpoint {
     track_effects: Vec<StreamEffects>,
 }
 
+impl RenderCheckpoint {
+    fn output_position(&self) -> usize {
+        self.peak_limiter.as_ref().map_or(self.position, |limiter| limiter.output_position())
+    }
+}
+
 impl RenderCursor {
     const BLOCK_SIZE: usize = 128;
     const MAX_CHECKPOINTS: usize = 32;
 
     pub fn position(&self) -> usize {
-        self.position
+        self.peak_limiter.as_ref().map_or(self.position, |limiter| limiter.output_position())
+    }
+
+    pub(crate) fn peak_reduction_db(&self) -> f64 {
+        self.peak_limiter.as_ref().map_or(0.0, |limiter| limiter.reduction_db())
     }
 
     pub fn spc_voice_peaks(&self) -> String {
@@ -691,21 +709,59 @@ impl RenderCursor {
     }
 
     pub fn remaining(&self) -> usize {
-        self.total_samples - self.position
+        self.total_samples - self.position()
     }
 
     /// Render up to the given buffer length and return the number of samples written.
     pub fn render_into(&mut self, output: &mut [f64]) -> usize {
-        self.render_channels(output, None)
+        if self.peak_limiter.is_none() {
+            return self.render_channels(output, None);
+        }
+        let mut right = [0.0; Self::BLOCK_SIZE];
+        output.chunks_mut(Self::BLOCK_SIZE).map(|left| {
+            let count = self.render_stereo_into(left, &mut right);
+            for (left, right) in left[..count].iter_mut().zip(right) {
+                *left = 0.5 * (*left + right);
+            }
+            count
+        }).sum()
     }
 
     pub fn render_stereo_into(&mut self, left: &mut [f64], right: &mut [f64]) -> usize {
         let frames = left.len().min(right.len());
-        self.render_channels(&mut left[..frames], Some(&mut right[..frames]))
+        let Some(limiter) = &self.peak_limiter else {
+            return self.render_channels(&mut left[..frames], Some(&mut right[..frames]));
+        };
+        let frames = frames.min(self.remaining());
+        if frames == 0 { return 0; }
+        let prefill = limiter.prefill();
+        let mut raw_left = [0.0; Self::BLOCK_SIZE];
+        let mut raw_right = [0.0; Self::BLOCK_SIZE];
+        let mut fed = 0;
+        while fed < prefill + frames {
+            let count = (prefill + frames - fed).min(Self::BLOCK_SIZE);
+            let raw_frames = self.render_channels(&mut raw_left[..count], Some(&mut raw_right[..count]));
+            raw_left[raw_frames..count].fill(0.0);
+            raw_right[raw_frames..count].fill(0.0);
+            let limiter = self.peak_limiter.as_mut().unwrap();
+            for (&l, &r) in raw_left[..count].iter().zip(&raw_right[..count]) {
+                let (l, r) = limiter.push((l, r));
+                if fed >= prefill {
+                    left[fed - prefill] = l;
+                    right[fed - prefill] = r;
+                }
+                fed += 1;
+            }
+        }
+        if self.checkpoints.back().map_or(self.position(), |saved| self.position().saturating_sub(saved.output_position()))
+            >= self.checkpoint_interval {
+            self.store_checkpoint();
+        }
+        frames
     }
 
     fn render_channels(&mut self, output: &mut [f64], mut right: Option<&mut [f64]>) -> usize {
-        let target = self.position + output.len().min(self.remaining());
+        let target = self.position + output.len().min(self.total_samples - self.position);
         let start = self.position;
         while self.position < target {
             self.voices.retain(|voice| !voice.voice.is_finished());
@@ -797,7 +853,7 @@ impl RenderCursor {
             let count = end - self.position;
             self.mixer.clear(count);
             for input in &mut self.track_inputs {
-                input[..count].fill(0.0);
+                input[..count].fill((0.0, 0.0));
             }
             for voice in &mut self.voices {
                 let live = if voice.route.placement.is_some_and(|id| self.live_placements.contains(&id)) {
@@ -806,9 +862,15 @@ impl RenderCursor {
                     &[]
                 };
                 if let Some(bus) = voice.route.effects {
+                    let stereo = self.track_effects[bus].stereo;
                     for (index, input) in self.track_inputs[bus][..count].iter_mut().enumerate() {
                         let (left, right) = voice.next_frame(self.position + index, live);
-                        *input += 0.5 * (left + right);
+                        if stereo {
+                            input.0 += left;
+                            input.1 += right;
+                        } else {
+                            input.0 += 0.5 * (left + right);
+                        }
                     }
                 } else {
                     for index in 0..count {
@@ -849,8 +911,9 @@ impl RenderCursor {
                     let mut left_sum = self.mixer.sum_at(index);
                     let mut right_sum = self.mixer.sum_right_at(index);
                     for (effects, input) in self.track_effects.iter_mut().zip(&self.track_inputs) {
-                        let sample = input[index] as f32;
-                        let (wet_left, wet_right) = effects.process(sample, sample);
+                        let (left, right) = input[index];
+                        let right = if effects.stereo { right } else { left };
+                        let (wet_left, wet_right) = effects.process(left as f32, right as f32);
                         left_sum += f64::from(wet_left);
                         right_sum += f64::from(wet_right);
                     }
@@ -871,7 +934,7 @@ impl RenderCursor {
                 }
             }
             self.position = end;
-            if self.position == next_checkpoint && self.position < self.total_samples {
+            if self.peak_limiter.is_none() && self.position == next_checkpoint && self.position < self.total_samples {
                 self.store_checkpoint();
             }
         }
@@ -895,6 +958,7 @@ impl RenderCursor {
 
     fn checkpoint(&self) -> RenderCheckpoint {
         RenderCheckpoint {
+            peak_limiter: self.peak_limiter.clone(),
             position: self.position,
             next_note: self.next_note,
             voices: self.voices.clone(),
@@ -905,7 +969,7 @@ impl RenderCursor {
     }
 
     pub fn remember_loop_start(&mut self) {
-        if self.loop_checkpoint.as_ref().is_none_or(|saved| saved.position != self.position) {
+        if self.loop_checkpoint.as_ref().is_none_or(|saved| saved.output_position() != self.position()) {
             self.loop_checkpoint = Some(self.checkpoint());
         }
     }
@@ -925,6 +989,10 @@ impl RenderCursor {
         let mut track_effects = self.track_effects.clone();
         for state in &mut track_effects { state.clear(); }
         Self {
+            peak_limiter: self.peak_limiter.clone().map(|mut limiter| {
+                limiter.reset();
+                limiter
+            }),
             engine: self.engine.clone(),
             scheduled: self.scheduled.clone(),
             tuning_pitch: self.tuning_pitch,
@@ -942,7 +1010,7 @@ impl RenderCursor {
             }),
             ordered_effect_settings: self.ordered_effect_settings.clone(),
             track_effects,
-            track_inputs: vec![[0.0; Self::BLOCK_SIZE]; self.track_inputs.len()],
+            track_inputs: vec![[(0.0, 0.0); Self::BLOCK_SIZE]; self.track_inputs.len()],
             live_placements: HashSet::new(),
             live_values: Vec::new(),
             checkpoints: VecDeque::new(),
@@ -964,7 +1032,7 @@ impl RenderCursor {
             (None, None) => true,
             _ => false,
         };
-        if self.monitor_mix != previous.monitor_mix || self.tuning_pitch != previous.tuning_pitch
+        if self.peak_limiter.is_some() || previous.peak_limiter.is_some() || self.monitor_mix != previous.monitor_mix || self.tuning_pitch != previous.tuning_pitch
             || self.effect_settings != previous.effect_settings
             || self.ordered_effect_settings != previous.ordered_effect_settings
             || !automation_matches
@@ -988,6 +1056,7 @@ impl RenderCursor {
 
     fn restore(&mut self, saved: &RenderCheckpoint) {
         self.position = saved.position;
+        self.peak_limiter.clone_from(&saved.peak_limiter);
         self.next_note = saved.next_note;
         self.voices.clone_from(&saved.voices);
         self.effects.clone_from(&saved.effects);
@@ -1053,18 +1122,14 @@ impl RenderCursor {
             .checkpoints
             .iter()
             .chain(self.loop_checkpoint.iter())
-            .filter(|saved| saved.position <= position)
-            .max_by_key(|saved| saved.position);
-        if let Some(saved) =
-            checkpoint.filter(|saved| self.position > position || saved.position > self.position)
-        {
-            self.position = saved.position;
-            self.next_note = saved.next_note;
-            self.voices.clone_from(&saved.voices);
-            self.effects.clone_from(&saved.effects);
-            self.automation.clone_from(&saved.automation);
-            self.track_effects.clone_from(&saved.track_effects);
-        } else if self.position > position {
+            .filter(|saved| saved.output_position() <= position)
+            .max_by_key(|saved| saved.output_position());
+        if let Some(saved) = checkpoint.filter(|saved| {
+            self.position() > position || saved.output_position() > self.position()
+        }).cloned() {
+            self.restore(&saved);
+        } else if self.position() > position {
+            if let Some(limiter) = &mut self.peak_limiter { limiter.reset(); }
             self.position = 0;
             self.next_note = 0;
             self.voices.clear();
@@ -1078,12 +1143,12 @@ impl RenderCursor {
         }
 
         let mut scratch = [0.0; Self::BLOCK_SIZE];
-        let target = position.min(self.position.saturating_add(frames.max(1)));
-        while self.position < target {
-            let count = (target - self.position).min(scratch.len());
+        let target = position.min(self.position().saturating_add(frames.max(1)));
+        while self.position() < target {
+            let count = (target - self.position()).min(scratch.len());
             self.render_into(&mut scratch[..count]);
         }
-        self.position == position
+        self.position() == position
     }
 }
 
@@ -1193,7 +1258,7 @@ impl AudioEngine {
             ordered_buses.insert(*id, track_effects.len());
             track_effects.push(StreamEffects::for_route(effects, self.sample_rate));
         }
-        let track_inputs = vec![[0.0; RenderCursor::BLOCK_SIZE]; track_effects.len()];
+        let track_inputs = vec![[(0.0, 0.0); RenderCursor::BLOCK_SIZE]; track_effects.len()];
 
         let track_automation: HashMap<_, _> = event_list.events.iter().filter_map(|event| {
             let EventKind::TrackAutomation { id, curves } = &event.kind else { return None };
@@ -1311,7 +1376,14 @@ impl AudioEngine {
             }
         };
 
+        let peak_limiter = event_list.events.iter().find_map(|event| {
+            let EventKind::SetProperty { target, value } = &event.kind else { return None; };
+            if target != "song.peakCeilingDbtp" { return None; }
+            let ceiling = value.parse::<f64>().ok()?;
+            Some(super::peak_limiter::PeakLimiter::new(self.sample_rate, ceiling))
+        });
         RenderCursor {
+            peak_limiter,
             engine: self.clone(),
             scheduled: scheduled.into(),
             tuning_pitch,
@@ -2178,6 +2250,50 @@ mod tests {
             max > 0.01,
             "Composite split mode should produce sound for C4, max={max}"
         );
+    }
+
+    #[test]
+    fn mastered_stereo_keeps_the_same_frames_on_seek_and_loop() {
+        let song = crate::package::SongPackage::compile(
+            r#"
+            song.masterGainDb = 24;
+            song.peakCeilingDbtp = -1;
+            const voice = Oscillator({type: 'square', gain: 0.7});
+            const steady = Compressor({threshold: -18, ratio: 2, knee: 6});
+            phrase(); phrase();
+            track phrase() {
+                track.instrument = voice;
+                track.effects = [steady];
+                A4 1; E5 1;
+            }
+            "#,
+        ).unwrap();
+        for rate in [44_100.0, 48_000.0] {
+            let engine = AudioEngine::new(rate);
+            let mut cursor = engine.render_cursor(song.score());
+            let count = cursor.remaining();
+            let mut left = vec![0.0; count];
+            let mut right = vec![0.0; count];
+            for (left, right) in left.chunks_mut(373).zip(right.chunks_mut(373)) {
+                let previous = cursor.position();
+                assert_eq!(cursor.render_stereo_into(left, right), left.len());
+                assert_eq!(cursor.position(), previous + left.len());
+            }
+            assert_eq!(cursor.remaining(), 0);
+            assert!(cursor.peak_reduction_db() > 0.0);
+            assert!(left.iter().all(|value| value.abs() <= 10.0_f64.powf(-1.0 / 20.0)));
+            let loop_at = 13_897;
+            cursor.seek(loop_at);
+            cursor.remember_loop_start();
+            for _ in 0..2 {
+                cursor.seek(loop_at);
+                let mut l = [0.0; 413];
+                let mut r = [0.0; 413];
+                assert_eq!(cursor.render_stereo_into(&mut l, &mut r), 413);
+                assert_eq!(l, left[loop_at..loop_at + l.len()]);
+                assert_eq!(r, right[loop_at..loop_at + r.len()]);
+            }
+        }
     }
 
     #[test]

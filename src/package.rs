@@ -133,6 +133,20 @@ impl ScoreTiming {
     }
 }
 
+pub(crate) fn mastering_bounds(property: &str) -> Option<(f64, f64)> {
+    Some(match property {
+        "song.masterThreshold" => (-60.0, 0.0),
+        "song.masterRatio" => (1.0, 20.0),
+        "song.masterKnee" => (0.0, 24.0),
+        "song.masterAttack" => (0.0001, 1.0),
+        "song.masterRelease" => (0.001, 5.0),
+        "song.masterMakeup" => (-24.0, 24.0),
+        "song.masterGainDb" => (-36.0, 24.0),
+        "song.peakCeilingDbtp" => (-12.0, -0.1),
+        _ => return None,
+    })
+}
+
 pub fn score_timing(score: &EventList) -> Result<ScoreTiming, String> {
     score_timing_with_defaults(score, 120.0, 440.0)
 }
@@ -150,10 +164,20 @@ pub(crate) fn score_timing_with_defaults(
     let mut delay_feedback = None;
     let mut chorus_mix = None;
     let mut compressor_threshold = None;
+    let mut mastering = std::collections::HashMap::new();
     for event in &score.events {
         let EventKind::SetProperty { target, value } = &event.kind else {
             continue;
         };
+        if let Some((low, high)) = mastering_bounds(target) {
+            let number = value.parse::<f64>().ok()
+                .filter(|number| (low..=high).contains(number))
+                .ok_or_else(|| format!("{target} must be in {low}..={high}"))?;
+            if event.time != 0.0 || mastering.insert(target, number).is_some_and(|previous| previous != number) {
+                return Err(format!("A finite score needs one {target} value at beat zero"));
+            }
+            continue;
+        }
         let (slot, low, high) = match target.as_str() {
             "song.beatsPerMinute" => (&mut bpm, 6.0, 600.0),
             "song.tuningPitch" => (&mut tuning, 100.0, 1_000.0),
@@ -342,6 +366,7 @@ pub(crate) fn validate_score(score: &EventList) -> Result<(), String> {
                     || route_buffer_seconds > compiler::MAX_ROUTE_BUFFER_SECONDS
                     || effects.is_empty() || effects.len() > compiler::MAX_EFFECTS_PER_ROUTE
                     || effects.iter().any(|effect| match *effect {
+                        compiler::Effect::Compressor(settings) => !settings.valid(),
                         compiler::Effect::Delay { seconds, feedback, mix } =>
                             !(0.001..=2.0).contains(&seconds) || !(0.0..=0.85).contains(&feedback) || !(0.0..=1.0).contains(&mix),
                         compiler::Effect::Reverb { room_size, damping, mix } =>
@@ -362,7 +387,7 @@ pub(crate) fn validate_score(score: &EventList) -> Result<(), String> {
                 }
             }
             EventKind::SongWrite { property, value } => {
-                if !property.starts_with("song.") || !value.is_finite()
+                if !property.starts_with("song.") || !value.is_finite() || mastering_bounds(property).is_some()
                     || song_value_bounds(property).is_some_and(|(min, max)| !(min..=max).contains(value))
                 {
                     return Err("Invalid scheduled song property".into());
@@ -377,7 +402,7 @@ pub(crate) fn validate_score(score: &EventList) -> Result<(), String> {
                 }
             }
             EventKind::SetProperty { target, .. }
-                if !matches!(
+                if mastering_bounds(target).is_none() && !matches!(
                     target.as_str(),
                     "song.beatsPerMinute" | "song.tuningPitch" | "track.instrument" | "song.roomMix"
                         | "song.delayMix" | "song.delayBeats" | "song.delayFeedback" | "song.chorusMix" | "song.compressorThreshold"

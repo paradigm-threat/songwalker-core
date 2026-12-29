@@ -3,6 +3,35 @@
 //! Implements a feed-forward compressor with threshold, ratio, knee,
 //! attack, and release parameters matching the WebAudio DynamicsCompressorNode.
 
+/// Settings shared by authored track effects and the master compressor.
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct CompressorSettings {
+    pub threshold: f64,
+    pub ratio: f64,
+    pub knee: f64,
+    pub attack: f64,
+    pub release: f64,
+    pub makeup_gain: f64,
+}
+
+impl CompressorSettings {
+    pub(crate) fn valid(self) -> bool {
+        (-60.0..=0.0).contains(&self.threshold)
+            && (1.0..=20.0).contains(&self.ratio)
+            && (0.0..=24.0).contains(&self.knee)
+            && (0.0001..=1.0).contains(&self.attack)
+            && (0.001..=5.0).contains(&self.release)
+            && (-24.0..=24.0).contains(&self.makeup_gain)
+    }
+
+    pub(crate) fn processor(self, rate: f64) -> Compressor {
+        let mut compressor = Compressor::with_params(rate, self.threshold, self.ratio, self.attack, self.release);
+        compressor.knee = self.knee;
+        compressor.makeup_gain = self.makeup_gain;
+        compressor
+    }
+}
+
 /// A stereo dynamics compressor.
 #[derive(Debug, Clone)]
 pub struct Compressor {

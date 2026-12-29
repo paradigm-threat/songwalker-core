@@ -263,6 +263,7 @@ pub struct NoteState {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum Effect {
+    Compressor(crate::dsp::compressor::CompressorSettings),
     Delay { seconds: f64, feedback: f64, mix: f64 },
     Reverb { room_size: f64, damping: f64, mix: f64 },
 }
@@ -272,6 +273,7 @@ impl Effect {
         match self {
             Self::Delay { seconds, .. } => *seconds,
             Self::Reverb { .. } => 0.5,
+            Self::Compressor(_) => 0.0,
         }
     }
 }

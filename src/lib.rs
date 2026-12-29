@@ -151,6 +151,21 @@ impl SongDocument {
             .map_err(|error| JsValue::from_str(&error))
     }
 
+    /// Render the mix with candidate normalization settings, retaining authored effects and assets.
+    pub fn mastering_stream(&self, sample_rate: u32, presets_json: &str, gain: f64, ceiling: Option<f64>) -> Result<SongStream, JsValue> {
+        use compiler::{Event, EventKind};
+        let mut score = self.output.score.clone();
+        score.events.retain(|event| !matches!(&event.kind, EventKind::SetProperty { target, .. }
+            if target == "song.masterGainDb" || target == "song.peakCeilingDbtp"));
+        for (target, value) in [("song.masterGainDb", Some(gain)), ("song.peakCeilingDbtp", ceiling)] {
+            if let Some(value) = value {
+                score.events.insert(0, Event { time: 0.0, track_name: None,
+                    kind: EventKind::SetProperty { target: target.into(), value: value.to_string() } });
+            }
+        }
+        SongStream::from_score(&score, &self.presets, sample_rate, presets_json, &[])
+    }
+
     pub fn stream(&self, sample_rate: u32, presets_json: &str) -> Result<SongStream, JsValue> {
         SongStream::from_score(&self.output.score, &self.presets, sample_rate, presets_json, &self.output.origins)
     }
@@ -622,6 +637,10 @@ impl SongStream {
         let mut mono = [0.0; 4096];
         self.cursor.render_into(&mut mono[..count]);
         mono[..count].iter().map(|sample| *sample as f32).collect()
+    }
+
+    pub fn peak_reduction_db(&self) -> f64 {
+        self.cursor.peak_reduction_db()
     }
 
     pub fn next_stereo(&mut self, frames: usize) -> Vec<f32> {

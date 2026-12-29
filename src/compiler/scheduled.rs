@@ -71,6 +71,7 @@ pub(super) fn cursor_context(program: &Program, at: usize) -> Result<CursorConte
 
 #[derive(Clone)]
 enum EffectDefinition {
+    Compressor(crate::dsp::compressor::CompressorSettings),
     Delay {
         beats: f64,
         feedback: f64,
@@ -86,6 +87,7 @@ enum EffectDefinition {
 impl EffectDefinition {
     fn at_tempo(&self, bpm: f64) -> Result<Effect, String> {
         Ok(match *self {
+            Self::Compressor(settings) => Effect::Compressor(settings),
             Self::Delay {
                 beats,
                 feedback,
@@ -384,7 +386,7 @@ impl<'a> Timeline<'a> {
                 }
                 Statement::ConstDecl { name, value, .. }
                     if matches!(value,
-                    Expr::FunctionCall { function, .. } if function == "Delay" || function == "Reverb") =>
+                    Expr::FunctionCall { function, .. } if matches!(function.as_str(), "Delay" | "Reverb" | "Compressor")) =>
                 {
                     ctx.step()?;
                     if self.effects.contains_key(name)
@@ -613,6 +615,14 @@ impl<'a> Timeline<'a> {
                 }
                 write(ctx, "song.tuningPitch", hz)
             }
+            property if crate::package::mastering_bounds(property).is_some() => {
+                let (min, max) = crate::package::mastering_bounds(property).unwrap();
+                if call.name.is_some() || call.at != 0.0 {
+                    return Err(format!("{property} must be set at the beginning of the song"));
+                }
+                let value = number(ctx, property, value, min, max)?;
+                ctx.emit(EventKind::SetProperty { target: property.to_owned(), value: value.to_string() })
+            }
             property if property.starts_with("song.") => {
                 let value = if let Some((min, max)) = crate::package::song_value_bounds(property) {
                     number(ctx, property, value, min, max)?
@@ -805,6 +815,14 @@ impl<'a> Timeline<'a> {
                 .map_or(Ok(default), |value| number(ctx, key, value, low, high))
         };
         let effect = match function.as_str() {
+            "Compressor" => EffectDefinition::Compressor(crate::dsp::compressor::CompressorSettings {
+                threshold: field("threshold", -18.0, -60.0, 0.0)?,
+                ratio: field("ratio", 2.0, 1.0, 20.0)?,
+                knee: field("knee", 6.0, 0.0, 24.0)?,
+                attack: field("attack", 0.015, 0.0001, 1.0)?,
+                release: field("release", 0.12, 0.001, 5.0)?,
+                makeup_gain: field("makeupGain", 0.0, -24.0, 24.0)?,
+            }),
             "Delay" => EffectDefinition::Delay {
                 beats: field("beats", 0.5, 0.03125, 4.0)?,
                 feedback: field("feedback", 0.25, 0.0, 0.85)?,
