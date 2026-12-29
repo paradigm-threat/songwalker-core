@@ -54,6 +54,12 @@ pub struct InstrumentConfig {
     /// Low-pass cutoff in Hz.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lowpass: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cutoff: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resonance: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cutoff_envelope: Option<FilterEnvelope>,
     /// High-pass cutoff in Hz.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub highpass: Option<f64>,
@@ -103,6 +109,9 @@ impl Default for InstrumentConfig {
             partials: None,
             brightness: None,
             lowpass: None,
+            cutoff: None,
+            resonance: None,
+            cutoff_envelope: None,
             highpass: None,
             tremolo_rate: None,
             tremolo_depth: None,
@@ -121,6 +130,65 @@ impl Default for InstrumentConfig {
             chip: None,
             chip_id: None,
         }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct FilterEnvelope {
+    pub attack: f64,
+    pub decay: f64,
+    pub sustain: f64,
+    pub release: f64,
+    pub depth: f64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum TrackParameter {
+    Volume,
+    Expression,
+    PitchBend,
+    Cutoff,
+    Resonance,
+}
+
+impl TrackParameter {
+    pub(crate) fn parse(name: &str) -> Option<Self> {
+        match name {
+            "volume" => Some(Self::Volume),
+            "expression" => Some(Self::Expression),
+            "pitchBend" => Some(Self::PitchBend),
+            "cutoff" => Some(Self::Cutoff),
+            "resonance" => Some(Self::Resonance),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn accepts(self, value: f64) -> bool {
+        match self {
+            Self::Volume | Self::Expression => (0.0..=1.0).contains(&value),
+            Self::PitchBend => (-96.0..=96.0).contains(&value),
+            Self::Cutoff | Self::Resonance => (0.0..=127.0).contains(&value),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TrackCurve {
+    pub parameter: TrackParameter,
+    /// Offsets in song beats, relative to the assignment.
+    pub points: Vec<[f64; 2]>,
+}
+
+impl TrackCurve {
+    pub(crate) const MAX_POINTS: usize = 8192;
+
+    pub(crate) fn valid(&self) -> bool {
+        (1..=Self::MAX_POINTS).contains(&self.points.len())
+            && self.points.iter().all(|[beat, value]| {
+                beat.is_finite() && *beat >= 0.0 && self.parameter.accepts(*value)
+            })
+            && self.points.windows(2).all(|pair| pair[0][0] < pair[1][0])
     }
 }
 
@@ -176,6 +244,7 @@ pub enum EventKind {
     SetProperty { target: String, value: String },
     /// An ordered effect route owned by one call. Notes reference it by ID.
     EffectRoute { id: u32, effects: Vec<Effect> },
+    TrackAutomation { id: usize, curves: Vec<TrackCurve> },
     /// A shared value changes at this event's playback position.
     SongWrite { property: String, value: f64 },
     /// Preset reference (for compile-time extraction / preloading).
@@ -188,10 +257,13 @@ pub struct NoteState {
     pub beats_per_minute: f64,
     pub gain: f64,
     pub effect_route: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub automation_route: Option<usize>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum Effect {
+    Compressor(crate::dsp::compressor::CompressorSettings),
     Delay { seconds: f64, feedback: f64, mix: f64 },
     Reverb { room_size: f64, damping: f64, mix: f64 },
 }
@@ -201,6 +273,7 @@ impl Effect {
         match self {
             Self::Delay { seconds, .. } => *seconds,
             Self::Reverb { .. } => 0.5,
+            Self::Compressor(_) => 0.0,
         }
     }
 }
@@ -251,6 +324,8 @@ pub(crate) struct EditorOrigin {
 pub(crate) struct EditorInstrument {
     key: String,
     name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    config: Option<InstrumentConfig>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     hits: BTreeMap<String, DrumHit>,
 }
@@ -295,10 +370,24 @@ struct LocatedEvent {
     origin: EditorOrigin,
 }
 
+#[derive(Debug, Serialize)]
+pub(crate) struct SourceTiming {
+    pub span_start: usize,
+    pub span_end: usize,
+    pub placement: Option<usize>,
+    pub beat: f64,
+    pub end: f64,
+    pub tempo: f64,
+    pub tuning: f64,
+    pub instrument: Option<usize>,
+    pub generated: bool,
+}
+
 pub(crate) struct EditorScore {
     pub libraries: Vec<crate::libraries::SampleLibrary>,
     pub score: EventList,
     pub cursor_beat: f64,
+    pub source_timing: Vec<SourceTiming>,
     pub origins: Vec<EditorOrigin>,
     pub placements: Vec<EditorPlacement>,
     pub instruments: Vec<EditorInstrument>,
@@ -328,6 +417,7 @@ struct CompileCtx {
     /// Collected events.
     events: Vec<LocatedEvent>,
     placements: Option<Vec<EditorPlacement>>,
+    source_timing: Vec<SourceTiming>,
     active_placement: Option<usize>,
     loop_depth: usize,
     /// Track definitions available for lookup.
@@ -385,6 +475,7 @@ impl CompileCtx {
             current_track_name: None,
             events: Vec::new(),
             placements: None,
+            source_timing: Vec::new(),
             active_placement: None,
             loop_depth: 0,
             consts: HashMap::new(),
@@ -523,7 +614,7 @@ fn compile_internal(program: &Program, editor: bool) -> Result<EditorScore, Stri
     ctx.placements = editor.then(Vec::new);
     if editor {
         ctx.current_instrument.origin = Some(0);
-        ctx.instruments.push(EditorInstrument { key: "default".into(), name: "Default instrument".into(), hits: BTreeMap::new() });
+        ctx.instruments.push(EditorInstrument { key: "default".into(), name: "Default instrument".into(), config: None, hits: BTreeMap::new() });
     }
     let mut definitions = HashSet::new();
 
@@ -558,7 +649,7 @@ fn compile_internal(program: &Program, editor: bool) -> Result<EditorScore, Stri
         end_mode: ctx.end_mode,
     };
     crate::package::validate_score(&score)?;
-    Ok(EditorScore { score, libraries, cursor_beat: ctx.cursor, origins, placements: ctx.placements.unwrap_or_default(), instruments: ctx.instruments, kit_bindings: ctx.kit_bindings.into_iter().collect() })
+    Ok(EditorScore { score, libraries, cursor_beat: ctx.cursor, source_timing: ctx.source_timing, origins, placements: ctx.placements.unwrap_or_default(), instruments: ctx.instruments, kit_bindings: ctx.kit_bindings.into_iter().collect() })
 }
 
 /// Compatibility entry point for the editor. Editor and playback validate identically.
@@ -574,7 +665,7 @@ fn compile_statement(ctx: &mut CompileCtx, stmt: &Statement) -> Result<(), Strin
             Ok(())
         }
         Statement::TrackCall { name, .. } if name == "library" => Ok(()),
-        Statement::TrackCall { .. } => Err("Call outside the scheduler".into()),
+        Statement::TrackCall { .. } | Statement::Root(_) => Err("Musical statement outside the scheduler".into()),
         Statement::ConstDecl { name, value, .. } => {
             if ctx.consts.contains_key(name) || ctx.numbers.contains_key(name) || ctx.pitches.contains_key(name) {
                 return Err(format!("Duplicate constant '{name}'"));
@@ -591,6 +682,11 @@ fn compile_statement(ctx: &mut CompileCtx, stmt: &Statement) -> Result<(), Strin
                 return Ok(());
             }
             let instrument = bind_instrument(ctx, value, || (format!("const:{name}"), Some(name.clone())))?;
+            if instrument.binding.as_deref() == Some(name.as_str()) {
+                if let Some(id) = instrument.origin {
+                    ctx.instruments[id as usize].config = Some(instrument.config.clone());
+                }
+            }
             // Emit a PresetRef event if this references an external preset.
             if let Some(ref preset_name) = instrument.config.preset_ref {
                 ctx.emit(EventKind::PresetRef {
@@ -688,6 +784,25 @@ fn oscillator(ctx: &CompileCtx, argument: Option<&Expr>) -> Result<InstrumentCon
             config.waveform.clone_from(waveform);
             continue;
         }
+        if canonical == "cutoffEnvelope" {
+            let Expr::ObjectLit(fields) = value else {
+                return Err("cutoffEnvelope needs an object with attack, decay, sustain, release, and depth".into());
+            };
+            let mut envelope = FilterEnvelope { attack: 0.01, decay: 0.1, sustain: 0.7, release: 0.3, depth: 1.0 };
+            for (key, expr) in fields {
+                let value = numeric_value(ctx, expr).ok_or_else(|| format!("cutoffEnvelope.{key} needs a number"))?;
+                match key.as_str() {
+                    "attack" => envelope.attack = value,
+                    "decay" => envelope.decay = value,
+                    "sustain" => envelope.sustain = value,
+                    "release" => envelope.release = value,
+                    "depth" => envelope.depth = value,
+                    _ => return Err(format!("Unknown cutoff envelope property '{key}'")),
+                }
+            }
+            config.cutoff_envelope = Some(envelope);
+            continue;
+        }
         if canonical == "partials" {
             let Expr::Array(partials) = value else {
                 return Err("Additive partials require an array of gains".into());
@@ -710,6 +825,8 @@ fn oscillator(ctx: &CompileCtx, argument: Option<&Expr>) -> Result<InstrumentCon
             "detune" => config.detune = Some(value),
             "mixer" => config.mixer = Some(value),
             "lowpass" => config.lowpass = Some(value),
+            "cutoff" => config.cutoff = Some(value),
+            "resonance" => config.resonance = Some(value),
             "highpass" => config.highpass = Some(value),
             "tremoloRate" => config.tremolo_rate = Some(value),
             "tremoloDepth" => config.tremolo_depth = Some(value),
@@ -751,7 +868,7 @@ fn bind_instrument(
         *ctx.instrument_ids.entry(key.clone()).or_insert_with(|| {
             let id = ctx.instruments.len();
             let name = name.or_else(|| config.preset_ref.clone()).unwrap_or_else(|| config.waveform.clone());
-            ctx.instruments.push(EditorInstrument { key, name, hits: BTreeMap::new() });
+            ctx.instruments.push(EditorInstrument { key, name, config: None, hits: BTreeMap::new() });
             id
         })
     });
@@ -1226,6 +1343,16 @@ pub fn cursor_context(source: &str, cursor_byte_offset: usize) -> Result<CursorC
 mod tests {
     use super::*;
     use crate::parse;
+
+    #[test]
+    fn editor_keeps_resolved_settings_for_unused_instruments() {
+        let program = parse("const amount = 62; const unused = Oscillator({type: 'triangle', cutoff: amount}); riff(); track riff() { C4 1 }").unwrap();
+        let editor = compile_for_editor(&program).unwrap();
+        let instrument = editor.instruments.iter().find(|row| row.key == "const:unused").unwrap();
+        let config = instrument.config.as_ref().unwrap();
+        assert_eq!(config.waveform, "triangle");
+        assert_eq!(config.cutoff, Some(62.0));
+    }
 
     #[test]
     fn test_compile_simple_track() {

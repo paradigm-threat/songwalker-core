@@ -4,12 +4,14 @@ set -euo pipefail
 here="$(cd "$(dirname "$0")/.." && pwd)"
 gme="$here/vendor/game-music-emu/gme"
 out_dir="${1:-$here/../songwalker-js/src/wasm}"
-zig="${ZIG:-/tmp/zig/zig-linux-x86_64-0.13.0/zig}"
+zig="${ZIG:-$(command -v zig || true)}"
 if [[ ! -x "$zig" ]]; then
   echo "zig not found at $zig" >&2
   exit 1
 fi
-mkdir -p "$out_dir" /tmp/sw-chip-wasm
+build_dir=$(mktemp -d "$here/.chip-wasm.XXXXXX")
+trap 'rm -rf "$build_dir"' EXIT
+mkdir -p "$out_dir"
 sources=(
   Ay_Apu.cpp Ay_Cpu.cpp Ay_Emu.cpp Blip_Buffer.cpp Classic_Emu.cpp Data_Reader.cpp
   Dual_Resampler.cpp Effects_Buffer.cpp Fir_Resampler.cpp Gb_Apu.cpp Gb_Cpu.cpp Gb_Oscs.cpp
@@ -22,19 +24,20 @@ sources=(
 )
 objs=()
 for source in "${sources[@]}"; do
-  obj="/tmp/sw-chip-wasm/${source%.cpp}.o"
+  obj="${build_dir}/${source%.cpp}.o"
   "$zig" c++ -target wasm32-wasi -O2 -fno-exceptions -fno-rtti -DNDEBUG -DBLARGG_BUILD_DLL -DVGM_YM2612_GENS \
     -I "$gme" -c "$gme/$source" -o "$obj"
   objs+=("$obj")
 done
 "$zig" c++ -target wasm32-wasi -O2 -fno-exceptions -fno-rtti -DNDEBUG -I "$gme" \
-  -c "$here/wasm/chip_decode.cpp" -o /tmp/sw-chip-wasm/chip_decode.o
+  -c "$here/wasm/chip_decode.cpp" -o ${build_dir}/chip_decode.o
 "$zig" c++ -target wasm32-wasi -O2 -fno-exceptions -fno-rtti \
-  -c "$here/wasm/cxx_wasm_rt.cpp" -o /tmp/sw-chip-wasm/cxx_wasm_rt.o
+  -c "$here/wasm/cxx_wasm_rt.cpp" -o ${build_dir}/cxx_wasm_rt.o
 "$zig" c++ -target wasm32-wasi -O2 -fno-exceptions -nostdlib++ -mexec-model=reactor \
   -Wl,--export=chip_alloc -Wl,--export=chip_dealloc -Wl,--export=chip_set_sample_rate \
   -Wl,--export=chip_sample_rate -Wl,--export=chip_voice_names -Wl,--export=chip_render \
+  -Wl,--export=chip_render_metered -Wl,--export=chip_voice_peak_ptr -Wl,--export=chip_voice_peak_count \
   -Wl,--export=chip_pcm_ptr -Wl,--export=chip_pcm_frames \
-  -o "$out_dir/songwalker_chip.wasm" "${objs[@]}" /tmp/sw-chip-wasm/chip_decode.o /tmp/sw-chip-wasm/cxx_wasm_rt.o
+  -o "$out_dir/songwalker_chip.wasm" "${objs[@]}" ${build_dir}/chip_decode.o ${build_dir}/cxx_wasm_rt.o
 cp "$here/vendor/game-music-emu/NOTICE" "$out_dir/GME_NOTICE.txt"
 echo "wrote $out_dir/songwalker_chip.wasm"

@@ -202,6 +202,11 @@ BLARGG_EXPORT gme_type_t gme_type( Music_Emu const* );
 Other types return 0 when a dedicated hash is not available. */
 BLARGG_EXPORT unsigned long long gme_state_hash( Music_Emu const* );
 
+/* Optional SPC voice peaks before the master mix, 8 floats per 20 ms frame.
+   The caller owns the buffer and must keep it live until recording is disabled. */
+BLARGG_EXPORT int gme_set_spc_voice_peaks( Music_Emu*, float* frames, unsigned capacity );
+BLARGG_EXPORT unsigned gme_spc_voice_peak_frames( Music_Emu const* );
+
 /* Pointer to array of all music types, with NULL entry at end. Allows a player linked
 to this library to support new music types without having to be updated. */
 BLARGG_EXPORT gme_type_t const* gme_type_list();

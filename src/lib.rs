@@ -6,6 +6,7 @@ pub mod cues;
 pub mod dsp;
 mod editor_move;
 pub mod error;
+pub mod instrument_editor;
 pub mod lexer;
 pub mod libraries;
 pub mod package;
@@ -114,6 +115,7 @@ impl SongDocument {
             program: &'a ast::Program,
             score: &'a compiler::EventList,
             cursor_beat: f64,
+            source_timing: &'a [compiler::SourceTiming],
             origins: &'a [compiler::EditorOrigin],
             placements: &'a [compiler::EditorPlacement],
             instruments: &'a [compiler::EditorInstrument],
@@ -125,6 +127,7 @@ impl SongDocument {
             program: &self.program,
             score: &self.output.score,
             cursor_beat: self.output.cursor_beat,
+            source_timing: &self.output.source_timing,
             origins: &self.output.origins,
             placements: &self.output.placements,
             instruments: &self.output.instruments,
@@ -146,6 +149,21 @@ impl SongDocument {
         )
             .and_then(|package| package.to_bytes())
             .map_err(|error| JsValue::from_str(&error))
+    }
+
+    /// Render the mix with candidate normalization settings, retaining authored effects and assets.
+    pub fn mastering_stream(&self, sample_rate: u32, presets_json: &str, gain: f64, ceiling: Option<f64>) -> Result<SongStream, JsValue> {
+        use compiler::{Event, EventKind};
+        let mut score = self.output.score.clone();
+        score.events.retain(|event| !matches!(&event.kind, EventKind::SetProperty { target, .. }
+            if target == "song.masterGainDb" || target == "song.peakCeilingDbtp"));
+        for (target, value) in [("song.masterGainDb", Some(gain)), ("song.peakCeilingDbtp", ceiling)] {
+            if let Some(value) = value {
+                score.events.insert(0, Event { time: 0.0, track_name: None,
+                    kind: EventKind::SetProperty { target: target.into(), value: value.to_string() } });
+            }
+        }
+        SongStream::from_score(&score, &self.presets, sample_rate, presets_json, &[])
     }
 
     pub fn stream(&self, sample_rate: u32, presets_json: &str) -> Result<SongStream, JsValue> {
@@ -205,6 +223,12 @@ pub fn chip_register_pcm(
         loop_start: (loop_start >= 0).then_some(loop_start as usize),
     });
     Ok(())
+}
+
+/// Attach a decoder's 50 Hz SPC voice peaks to its prepared stereo render.
+#[wasm_bindgen]
+pub fn chip_register_spc_peaks(key: &str, peaks: &[f32]) {
+    chip::register_voice_peaks(key, peaks);
 }
 
 /// Cache key for one chip render after the file digest is known.
@@ -552,6 +576,11 @@ impl SongStream {
         self.cursor.position()
     }
 
+    /// Optional source-instance readings for the current render cursor.
+    pub fn spc_voice_peaks(&self) -> String {
+        self.cursor.spc_voice_peaks()
+    }
+
     pub fn seek(&mut self, frame: usize) {
         self.cursor.seek(frame);
     }
@@ -566,6 +595,16 @@ impl SongStream {
 
     pub fn set_monitor_mix(&mut self, audition: bool, placements: &[u32], muted: &[u32], backing: f64) {
         self.cursor.set_monitor_mix(audition.then_some(placements), muted, backing);
+    }
+
+    pub fn set_live_parameter(&mut self, placements: &[u32], name: &str, value: f64) {
+        if let Some(parameter) = compiler::TrackParameter::parse(name).filter(|parameter| parameter.accepts(value)) {
+            self.cursor.set_live_parameter(placements, parameter, value);
+        }
+    }
+
+    pub fn clear_live_parameters(&mut self) {
+        self.cursor.clear_live_parameters();
     }
 
     /// Compile a revised schedule against the same prepared instrument assets.
@@ -591,6 +630,17 @@ impl SongStream {
 
     pub fn adopt_loop_monitor(&mut self, prepared: &SongStream) {
         self.cursor.adopt_loop_monitor(&prepared.cursor);
+    }
+
+    pub fn next_mono(&mut self, frames: usize) -> Vec<f32> {
+        let count = frames.min(4096).min(self.frames.saturating_sub(self.cursor.position()));
+        let mut mono = [0.0; 4096];
+        self.cursor.render_into(&mut mono[..count]);
+        mono[..count].iter().map(|sample| *sample as f32).collect()
+    }
+
+    pub fn peak_reduction_db(&self) -> f64 {
+        self.cursor.peak_reduction_db()
     }
 
     pub fn next_stereo(&mut self, frames: usize) -> Vec<f32> {
@@ -694,6 +744,24 @@ pub fn render_single_note(
     instrument_json: &str,
     presets_json: &str,
 ) -> Result<Vec<f32>, JsValue> {
+    let mut stream = render_note_stream(pitch, velocity, gate_beats, bpm, tuning_pitch, sample_rate, instrument_json, presets_json)?;
+    let mut output = vec![0.0; stream.frames];
+    stream.cursor.render_into(&mut output);
+    Ok(output.into_iter().map(|sample| sample as f32).collect())
+}
+
+/// Prepare a meter-aware preview of one note using the ordinary preview renderer.
+#[wasm_bindgen]
+pub fn render_note_stream(
+    pitch: &str,
+    velocity: f64,
+    gate_beats: f64,
+    bpm: f64,
+    tuning_pitch: f64,
+    sample_rate: u32,
+    instrument_json: &str,
+    presets_json: &str,
+) -> Result<SongStream, JsValue> {
     let instrument: compiler::InstrumentConfig = serde_json::from_str(instrument_json)
         .map_err(|e| JsValue::from_str(&format!("Invalid instrument JSON: {e}")))?;
 
@@ -741,17 +809,69 @@ pub fn render_single_note(
     let mut engine = registered_engine(sample_rate, presets_json, &[])?;
     engine.prepare_chips(&event_list).map_err(|error| JsValue::from_str(&error))?;
 
-    let samples_f64 = engine.render(&event_list);
+    let cursor = engine.render_cursor(&event_list);
+    let frames = cursor.remaining().min(4 * sample_rate as usize);
+    Ok(SongStream { cursor, bpm, tuning_hz: tuning_pitch, frames })
+}
 
-    // Cap at 4 seconds.
-    let max_samples = (4.0 * sample_rate as f64) as usize;
-    let capped = if samples_f64.len() > max_samples {
-        &samples_f64[..max_samples]
-    } else {
-        &samples_f64
-    };
+/// One live built-in oscillator voice for real-time MIDI audition.
+#[wasm_bindgen]
+pub struct MidiVoice {
+    voice: dsp::voice::Voice,
+    filter: dsp::track_automation::VoiceFilter,
+    values: dsp::track_automation::TrackValues,
+}
 
-    Ok(capped.iter().map(|&s| s as f32).collect())
+#[wasm_bindgen]
+impl MidiVoice {
+    #[wasm_bindgen(constructor)]
+    pub fn new(pitch: &str, velocity: f64, tuning_hz: f64, rate: u32, instrument: &str) -> Result<MidiVoice, JsValue> {
+        validate_sample_rate(rate)?;
+        let instrument: compiler::InstrumentConfig = serde_json::from_str(instrument)
+            .map_err(|error| JsValue::from_str(&error.to_string()))?;
+        package::validate_instrument(&instrument).map_err(|error| JsValue::from_str(&error))?;
+        let frequency = dsp::engine::note_to_frequency_with_tuning(pitch, tuning_hz)
+            .filter(|frequency| frequency.is_finite() && *frequency > 0.0)
+            .ok_or_else(|| JsValue::from_str("Invalid MIDI preview pitch"))?;
+        let mut voice = dsp::voice::Voice::with_config(f64::from(rate), &instrument);
+        voice.note_on(frequency, (velocity / 127.0).clamp(0.0, 1.0));
+        Ok(Self {
+            voice,
+            filter: dsp::track_automation::VoiceFilter::new(f64::from(rate), &instrument),
+            values: Default::default(),
+        })
+    }
+
+    pub fn release(&mut self) {
+        self.voice.note_off();
+        self.filter.release();
+    }
+
+    pub fn set_parameter(&mut self, name: &str, value: f64) {
+        if let Some(parameter) = compiler::TrackParameter::parse(name).filter(|parameter| parameter.accepts(value)) {
+            self.values.set(parameter, value);
+        }
+    }
+
+    pub fn clear_parameter(&mut self, name: &str) {
+        match name {
+            "cutoff" => self.values.cutoff = None,
+            "resonance" => self.values.resonance = None,
+            _ => {}
+        }
+    }
+
+    pub fn render(&mut self, frames: usize) -> Vec<f32> {
+        (0..frames.min(4096)).map(|_| {
+            let dry = self.voice.next_sample_bent(self.values.bend * 100.0);
+            (self.filter.apply((dry, dry), self.values).0 * self.values.gain()) as f32
+        }).collect()
+    }
+
+    #[wasm_bindgen(getter)]
+    pub fn finished(&self) -> bool {
+        self.voice.is_finished()
+    }
 }
 
 #[cfg(test)]

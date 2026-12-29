@@ -110,3 +110,24 @@ fn archives_use_the_same_grammar_in_every_source_file() {
         .unwrap();
     assert_eq!(notes(&source).unwrap()[1].1, 0.);
 }
+
+#[test]
+fn song_root_notes_and_dotted_waits_share_the_track_clock() {
+    let source = r#"
+C4*60@0.5.
+[D4@0.25 F4@0.75] 2;
+C4*80();
+G4@1;
+track C4() { A4@1; }
+"#;
+    assert_eq!(
+        notes(source).unwrap(),
+        [
+            ("C4".into(), 0., 60., 0.5),
+            ("D4".into(), 1., 100., 0.25),
+            ("F4".into(), 1., 100., 0.75),
+            ("G4".into(), 3., 100., 1.),
+            ("A4".into(), 3., 100. * (80. / 127.), 1.),
+        ]
+    );
+}

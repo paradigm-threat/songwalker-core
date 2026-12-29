@@ -122,6 +122,8 @@ public:
 	
 	// DSP register file, excluding the echo buffer, so a looping driver can be recognized.
 	uint8_t const* dsp_regs() const { return dsp.regs(); }
+	void set_voice_peaks( float* frames, unsigned capacity ) { dsp.set_voice_peaks( frames, capacity ); }
+	unsigned voice_peak_frames() const { return dsp.voice_peak_frames(); }
 	
 	void run_until( time_t t ) { run_until_( t ); }
 public:

@@ -9,6 +9,8 @@ pub struct Program {
 /// A top-level statement.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum Statement {
+    /// A note, chord, or wait on the song timeline.
+    Root(TrackStatement),
     /// `track name(params) { body }`
     TrackDef {
         name: String,
@@ -16,6 +18,8 @@ pub enum Statement {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         defaults: Vec<(String, Expr)>,
         body: Vec<TrackStatement>,
+        #[serde(default)]
+        body_start: usize,
         span_start: usize,
         span_end: usize,
     },
@@ -228,6 +232,7 @@ impl Statement {
             | Statement::ConstDecl { span_start, span_end, .. }
             | Statement::Assignment { span_start, span_end, .. }
             | Statement::When { span_start, span_end, .. } => (*span_start, *span_end),
+            Statement::Root(statement) => statement.span(),
             Statement::Comment(_) => (usize::MAX, usize::MAX),
         }
     }

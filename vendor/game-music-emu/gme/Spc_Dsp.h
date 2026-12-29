@@ -47,6 +47,9 @@ public:
 	// Reduces emulation accuracy.
 	enum { voice_count = 8 };
 	void mute_voices( int mask );
+	// Optional peak frames at 50 Hz, in native voice order, before the master mix.
+	void set_voice_peaks( float* frames, unsigned capacity );
+	unsigned voice_peak_frames() const { return peak_frames; }
 
 	// If true, prevents channels and global volumes from being phase-negated
 	void disable_surround( bool disable = true );
@@ -145,6 +148,9 @@ private:
 		sample_t extra [extra_size];
 	};
 	state_t m;
+	float* peak_output;
+	unsigned peak_capacity, peak_frames, peak_samples;
+	unsigned voice_peak [voice_count];
 	
 	void init_counter();
 	void run_counter( int );

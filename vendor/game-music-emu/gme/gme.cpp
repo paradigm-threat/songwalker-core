@@ -423,6 +423,21 @@ unsigned long long gme_state_hash( Music_Emu const* me )
 	return 0;
 }
 
+int gme_set_spc_voice_peaks( Music_Emu* me, float* frames, unsigned capacity )
+{
+	if ( !me || me->type() != gme_spc_type || !me->voice_count() )
+		return 0;
+	STATIC_CAST( Spc_Emu*, me )->set_voice_peaks( frames, capacity );
+	return 1;
+}
+
+unsigned gme_spc_voice_peak_frames( Music_Emu const* me )
+{
+	if ( !me || me->type() != gme_spc_type || !me->voice_count() )
+		return 0;
+	return STATIC_CAST( Spc_Emu const*, me )->voice_peak_frames();
+}
+
 const char* gme_type_system( gme_type_t type )
 {
 	assert( type );

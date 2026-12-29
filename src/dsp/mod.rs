@@ -5,6 +5,8 @@
 //! the CLI renderer (offline WAV export).
 
 mod automation;
+mod peak_limiter;
+pub(crate) mod track_automation;
 pub mod chorus;
 pub mod composite;
 pub mod compressor;
