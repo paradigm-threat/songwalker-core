@@ -378,6 +378,7 @@ impl MonitorMix {
 #[derive(Clone)]
 struct RoutedVoice {
     voice: ActiveVoice,
+    instance: usize,
     route: VoiceRoute,
     note_gain: f64,
     gain: f64,
@@ -673,6 +674,22 @@ impl RenderCursor {
         self.position
     }
 
+    pub fn spc_voice_peaks(&self) -> String {
+        use serde_json::json;
+
+        let frames: Vec<_> = self.voices.iter().filter_map(|routed| {
+            let ActiveVoice::Chip(chip) = &routed.voice else { return None; };
+            if chip.finished() { return None; }
+            let peaks = crate::chip::voice_peaks(&chip.buffer.key, chip.cursor, self.engine.sample_rate)?;
+            let gain = (chip.velocity * chip.fade * routed.gain).clamp(0.0, 1.0) as f32;
+            Some(json!({
+                "id": format!("chip-{}-{}", chip.chip_id.unwrap_or_default(), routed.instance),
+                "peaks": peaks.map(|value| value * gain),
+            }))
+        }).take(16).collect();
+        serde_json::Value::Array(frames).to_string()
+    }
+
     pub fn remaining(&self) -> usize {
         self.total_samples - self.position
     }
@@ -741,7 +758,7 @@ impl RenderCursor {
                 } else { None };
                 if let Some(voice) = voice {
                     self.voices.push(RoutedVoice {
-                        voice, route: note.route, note_gain: note.gain, gain, target: gain, ramp_frames: 0,
+                        voice, instance: self.next_note, route: note.route, note_gain: note.gain, gain, target: gain, ramp_frames: 0,
                         automation: note.automation.clone(),
                         sample_rate: self.engine.sample_rate,
                         filter: (note.instrument.cutoff.is_some() || note.instrument.resonance.is_some()

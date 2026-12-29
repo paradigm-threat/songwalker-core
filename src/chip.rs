@@ -146,11 +146,12 @@ pub struct ChipInspection {
 struct ChipBank {
     files: HashMap<String, Vec<u8>>,
     buffers: HashMap<String, ChipBuffer>,
+    voice_peaks: HashMap<String, Arc<[f32]>>,
 }
 
 fn bank() -> &'static Mutex<ChipBank> {
     static BANK: OnceLock<Mutex<ChipBank>> = OnceLock::new();
-    BANK.get_or_init(|| Mutex::new(ChipBank { files: HashMap::new(), buffers: HashMap::new() }))
+    BANK.get_or_init(|| Mutex::new(ChipBank { files: HashMap::new(), buffers: HashMap::new(), voice_peaks: HashMap::new() }))
 }
 
 pub fn provide_file(name: &str, bytes: Vec<u8>) {
@@ -167,6 +168,29 @@ pub fn register_buffer(buffer: ChipBuffer) {
     if let Ok(mut bank) = bank().lock() {
         bank.buffers.insert(buffer.key.clone(), buffer);
     }
+}
+
+pub fn register_voice_peaks(key: &str, peaks: &[f32]) {
+    if peaks.len() < 8 || peaks.len() % 8 != 0 || peaks.len() > 8 * (600 * 50 + 4) {
+        return;
+    }
+    if let Ok(mut bank) = bank().lock() {
+        // Only attach data to a prepared file and limit the auxiliary cache.
+        if !bank.buffers.contains_key(key) {
+            return;
+        }
+        if bank.voice_peaks.len() >= 64 && !bank.voice_peaks.contains_key(key) {
+            bank.voice_peaks.clear();
+        }
+        bank.voice_peaks.insert(key.to_string(), peaks.to_vec().into());
+    }
+}
+
+pub fn voice_peaks(key: &str, position: f64, sample_rate: f64) -> Option<[f32; 8]> {
+    let bank = bank().lock().ok()?;
+    let values = bank.voice_peaks.get(key)?;
+    let window = ((position * 50.0 / sample_rate) as usize).min(values.len() / 8 - 1);
+    values.get(window * 8..window * 8 + 8)?.try_into().ok()
 }
 
 pub fn buffer_for(settings: &ChipSettings, sample_rate: u32) -> Result<ChipBuffer, String> {
@@ -638,6 +662,60 @@ mod native {
         fn gme_mute_voices(emu: *mut MusicEmu, mask: c_int);
         fn gme_enable_accuracy(emu: *mut MusicEmu, enabled: c_int);
         fn gme_mute_voice(emu: *mut MusicEmu, index: c_int, mute: c_int);
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn spc_voice_telemetry_preserves_pcm_and_isolates_muted_voices() {
+        unsafe extern "C" {
+            fn gme_set_spc_voice_peaks(emu: *mut MusicEmu, frames: *mut f32, capacity: u32) -> c_int;
+            fn gme_spc_voice_peak_frames(emu: *const MusicEmu) -> u32;
+        }
+        let mut spc = vec![0; 0x10200];
+        spc[..35].copy_from_slice(b"SNES-SPC700 Sound File Data v0.30\x1A\x1A");
+        spc[0x25..0x27].copy_from_slice(&0x0200_u16.to_le_bytes());
+        spc[0x300..0x302].copy_from_slice(&[0x2f, 0xfe]);
+        spc[0x500..0x509].copy_from_slice(&[0xc3, 0x03, 0x56, 0x76, 0x53, 0x0d, 0xba, 0x9a, 0xbd]);
+        spc[0x400..0x404].copy_from_slice(&[0x00, 0x04, 0x00, 0x04]);
+        let dsp = &mut spc[0x10100..0x10180];
+        for voice in [0, 16] {
+            dsp[voice + usize::from(voice != 0)] = 96;
+            dsp[voice + 3] = 2;
+            dsp[voice + 7] = 0x7f;
+        }
+        for addr in [0x0c, 0x1c] { dsp[addr] = 96; }
+        dsp[0x4c] = 3;
+        dsp[0x5d] = 3;
+        dsp[0x6c] = 0x20;
+
+        fn play(spc: &[u8], mute: c_int, peaks: Option<&mut [f32]>) -> Vec<i16> {
+            let mut emu = std::ptr::null_mut();
+            let mut audio = vec![0; 64_000];
+            unsafe {
+                assert!(gme_open_data(spc.as_ptr().cast(), spc.len() as c_long, &mut emu, 32_000).is_null());
+                let emu = Emu(emu);
+                gme_ignore_silence(emu.0, 1);
+                assert!(gme_start_track(emu.0, 0).is_null());
+                gme_mute_voices(emu.0, mute);
+                let recording = peaks.is_some();
+                if let Some(peaks) = peaks {
+                    assert_eq!(gme_set_spc_voice_peaks(emu.0, peaks.as_mut_ptr(), (peaks.len() / 8) as u32), 1);
+                }
+                assert!(gme_play(emu.0, audio.len() as c_int, audio.as_mut_ptr()).is_null());
+                let count = gme_spc_voice_peak_frames(emu.0);
+                assert!(if recording { (49..=50).contains(&count) } else { count == 0 });
+            }
+            audio
+        }
+        let mut peaks = [0.0; 8 * 50];
+        assert_eq!(play(&spc, 0, None), play(&spc, 0, Some(&mut peaks)));
+        assert!(peaks.chunks_exact(8).any(|frame| frame[0] > 0.01 && frame[1] > 0.01));
+        assert!(peaks.chunks_exact(8).all(|frame| frame[2..].iter().all(|level| *level == 0.0)));
+        play(&spc, 0b10, Some(&mut peaks));
+        assert!(peaks.chunks_exact(8).any(|frame| frame[0] > 0.01));
+        assert!(peaks.chunks_exact(8).all(|frame| frame[1] == 0.0));
+        play(&spc, 0xff, Some(&mut peaks));
+        assert!(peaks.iter().all(|level| *level == 0.0));
     }
 
     struct Emu(*mut MusicEmu);

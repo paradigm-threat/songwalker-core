@@ -317,6 +317,15 @@ void Spc_Dsp::run( int clock_count )
 					int l = output * v->volume [0];
 					int r = output * v->volume [1];
 					
+					if ( peak_output )
+					{
+						unsigned const voice = (unsigned) (v - m.voices);
+						unsigned const left = l < 0 ? -l : l;
+						unsigned const right = r < 0 ? -r : r;
+						unsigned const level = left > right ? left : right;
+						if ( level > voice_peak [voice] )
+							voice_peak [voice] = level;
+					}
 					main_out_l += l;
 					main_out_r += r;
 					
@@ -549,6 +558,18 @@ skip_brr:
 		}
 		while ( vbit < 0x100 );
 		
+		if ( peak_output && ++peak_samples == 640 )
+		{
+			for ( unsigned voice = 0; voice < voice_count; ++voice )
+			{
+				peak_output [peak_frames * voice_count + voice] = voice_peak [voice] / 4194304.0f;
+				voice_peak [voice] = 0;
+			}
+			peak_samples = 0;
+			if ( ++peak_frames == peak_capacity )
+				peak_output = 0;
+		}
+
 		// Echo position
 		int echo_offset = m.echo_offset;
 #ifdef SPC_ISOLATED_ECHO_BUFFER
@@ -647,8 +668,18 @@ void Spc_Dsp::mute_voices( int mask )
 	}
 }
 
+void Spc_Dsp::set_voice_peaks( float* frames, unsigned capacity )
+{
+	peak_output = capacity ? frames : 0;
+	peak_capacity = capacity;
+	peak_frames = 0;
+	peak_samples = 0;
+	memset( voice_peak, 0, sizeof voice_peak );
+}
+
 void Spc_Dsp::init( void* ram_64k )
 {
+	set_voice_peaks( 0, 0 );
 	m.ram = (uint8_t*) ram_64k;
 	mute_voices( 0 );
 	disable_surround( false );

@@ -208,6 +208,12 @@ pub fn chip_register_pcm(
     Ok(())
 }
 
+/// Attach a decoder's 50 Hz SPC voice peaks to its prepared stereo render.
+#[wasm_bindgen]
+pub fn chip_register_spc_peaks(key: &str, peaks: &[f32]) {
+    chip::register_voice_peaks(key, peaks);
+}
+
 /// Cache key for one chip render after the file digest is known.
 #[wasm_bindgen]
 pub fn chip_cache_key(settings_json: &str, digest: &str, sample_rate: u32) -> Result<String, JsValue> {
@@ -553,6 +559,11 @@ impl SongStream {
         self.cursor.position()
     }
 
+    /// Optional source-instance readings for the current render cursor.
+    pub fn spc_voice_peaks(&self) -> String {
+        self.cursor.spc_voice_peaks()
+    }
+
     pub fn seek(&mut self, frame: usize) {
         self.cursor.seek(frame);
     }
@@ -602,6 +613,13 @@ impl SongStream {
 
     pub fn adopt_loop_monitor(&mut self, prepared: &SongStream) {
         self.cursor.adopt_loop_monitor(&prepared.cursor);
+    }
+
+    pub fn next_mono(&mut self, frames: usize) -> Vec<f32> {
+        let count = frames.min(4096).min(self.frames.saturating_sub(self.cursor.position()));
+        let mut mono = [0.0; 4096];
+        self.cursor.render_into(&mut mono[..count]);
+        mono[..count].iter().map(|sample| *sample as f32).collect()
     }
 
     pub fn next_stereo(&mut self, frames: usize) -> Vec<f32> {
@@ -705,6 +723,24 @@ pub fn render_single_note(
     instrument_json: &str,
     presets_json: &str,
 ) -> Result<Vec<f32>, JsValue> {
+    let mut stream = render_note_stream(pitch, velocity, gate_beats, bpm, tuning_pitch, sample_rate, instrument_json, presets_json)?;
+    let mut output = vec![0.0; stream.frames];
+    stream.cursor.render_into(&mut output);
+    Ok(output.into_iter().map(|sample| sample as f32).collect())
+}
+
+/// Prepare a meter-aware preview of one note using the ordinary preview renderer.
+#[wasm_bindgen]
+pub fn render_note_stream(
+    pitch: &str,
+    velocity: f64,
+    gate_beats: f64,
+    bpm: f64,
+    tuning_pitch: f64,
+    sample_rate: u32,
+    instrument_json: &str,
+    presets_json: &str,
+) -> Result<SongStream, JsValue> {
     let instrument: compiler::InstrumentConfig = serde_json::from_str(instrument_json)
         .map_err(|e| JsValue::from_str(&format!("Invalid instrument JSON: {e}")))?;
 
@@ -752,17 +788,9 @@ pub fn render_single_note(
     let mut engine = registered_engine(sample_rate, presets_json, &[])?;
     engine.prepare_chips(&event_list).map_err(|error| JsValue::from_str(&error))?;
 
-    let samples_f64 = engine.render(&event_list);
-
-    // Cap at 4 seconds.
-    let max_samples = (4.0 * sample_rate as f64) as usize;
-    let capped = if samples_f64.len() > max_samples {
-        &samples_f64[..max_samples]
-    } else {
-        &samples_f64
-    };
-
-    Ok(capped.iter().map(|&s| s as f32).collect())
+    let cursor = engine.render_cursor(&event_list);
+    let frames = cursor.remaining().min(4 * sample_rate as usize);
+    Ok(SongStream { cursor, bpm, tuning_hz: tuning_pitch, frames })
 }
 
 /// One live built-in oscillator voice for real-time MIDI audition.

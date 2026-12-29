@@ -235,7 +235,13 @@ const char* chip_voice_names(const uint8_t* bytes, int len) {
     return g_voices;
 }
 
-int chip_render(const uint8_t* bytes, int len, int track, int mute_mask, int accuracy, int limit_ms) {
+static float* voice_peaks;
+static unsigned voice_peak_count;
+
+static int render_chip(const uint8_t* bytes, int len, int track, int mute_mask, int accuracy, int limit_ms, bool meter) {
+    free(voice_peaks);
+    voice_peaks = 0;
+    voice_peak_count = 0;
     free(g_pcm);
     g_pcm = 0;
     g_pcm_frames = 0;
@@ -268,6 +274,11 @@ int chip_render(const uint8_t* bytes, int len, int track, int mute_mask, int acc
         gme_delete(emu);
         return 0;
     }
+    if (meter && gme_type(emu) == gme_spc_type) {
+        const unsigned windows = plan.duration_ms / 20 + 4;
+        voice_peaks = (float*)malloc((size_t)windows * 8 * sizeof(float));
+        if (voice_peaks) gme_set_spc_voice_peaks(emu, voice_peaks, windows);
+    }
     if (gme_play(emu, frames * 2, raw)) {
         free(raw);
         free(g_pcm);
@@ -291,10 +302,22 @@ int chip_render(const uint8_t* bytes, int len, int track, int mute_mask, int acc
         g_pcm[frame * 2 + 1] = right;
     }
     free(raw);
+    voice_peak_count = gme_spc_voice_peak_frames(emu);
     gme_delete(emu);
     g_pcm_frames = frames;
     return frames;
 }
+
+int chip_render(const uint8_t* bytes, int len, int track, int mute_mask, int accuracy, int limit_ms) {
+    return render_chip(bytes, len, track, mute_mask, accuracy, limit_ms, false);
+}
+
+int chip_render_metered(const uint8_t* bytes, int len, int track, int mute_mask, int accuracy, int limit_ms) {
+    return render_chip(bytes, len, track, mute_mask, accuracy, limit_ms, true);
+}
+
+const float* chip_voice_peak_ptr() { return voice_peaks; }
+unsigned chip_voice_peak_count() { return voice_peak_count; }
 
 float* chip_pcm_ptr(void) {
     return g_pcm;

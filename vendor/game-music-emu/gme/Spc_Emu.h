@@ -70,6 +70,8 @@ protected:
 public:
 	// Hash of SPC700 registers and DSP voice registers. Echo RAM is excluded.
 	unsigned long long state_hash() const;
+	void set_voice_peaks( float* frames, unsigned capacity ) { apu.set_voice_peaks( frames, capacity ); }
+	unsigned voice_peak_frames() const { return apu.voice_peak_frames(); }
 private:
 	byte const* file_data;
 	long        file_size;
