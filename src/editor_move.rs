@@ -164,6 +164,8 @@ impl ExplicitMove {
 pub struct NoteMove {
     pitch: String,
     midi: i32,
+    pitch_shift: i32,
+    pitch_targeted: bool,
     beat: f64,
     pitch_range: SourceRange,
     timing: Option<Timing>,
@@ -271,6 +273,8 @@ impl NoteMove {
         Ok(Self {
             pitch: literal,
             midi,
+            pitch_shift: selected.origin.pitch_shift.unwrap_or(0),
+            pitch_targeted: selected.origin.pitch_target.is_some() && selected.origin.chord_member.unwrap_or(0) == 0,
             beat: selected.time,
             pitch_range,
             timing,
@@ -306,6 +310,18 @@ impl NoteMove {
         };
         let pitch = if midi == self.midi {
             self.pitch.clone()
+        } else {
+            if self.pitch_targeted {
+                return Err("Edit the ^pitch target in Code to change this pitch.");
+            }
+            let written = midi - self.pitch_shift;
+            if !(0..=127).contains(&written) {
+                return Err("The resulting written note must be between C-1 and G9.");
+            }
+            pitch_name(written)
+        };
+        let preview_pitch = if midi == self.midi && self.pitch_shift == 0 {
+            pitch.clone()
         } else {
             pitch_name(midi)
         };
@@ -345,7 +361,7 @@ impl NoteMove {
             }
         }
         Ok(MovePreview {
-            pitch,
+            pitch: preview_pitch,
             beat: self.beat + delta,
             delta,
             source_offset,
@@ -409,7 +425,7 @@ impl<'a> SourceNote<'a> {
                 other => other,
             });
         }
-        if note_to_midi(&normalized) != note_to_midi(self.pitch) {
+        if note_to_midi(&normalized) != note_to_midi(self.origin.written_pitch.as_deref().unwrap_or(self.pitch)) {
             return Err("The note pitch changed.");
         }
         Ok((start, start + length))
@@ -419,7 +435,7 @@ impl<'a> SourceNote<'a> {
         let Some(step) = self
             .origin
             .step
-            .filter(|_| self.origin.chord_member.is_none() && !self.origin.generated)
+            .filter(|_| self.origin.chord_member.is_none() && !self.origin.generated && self.origin.pitch_target.is_none())
         else {
             return Ok(None);
         };

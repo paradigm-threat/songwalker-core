@@ -43,6 +43,14 @@ impl Mixer {
         }
     }
 
+    pub(crate) fn sum_at(&self, index: usize) -> f64 {
+        self.buffer[index]
+    }
+
+    pub(crate) fn master_sample(&self, sum: f64) -> f64 {
+        soft_clip(sum * self.master_gain)
+    }
+
     /// Access the raw buffer length.
     pub fn len(&self) -> usize {
         self.buffer.len()

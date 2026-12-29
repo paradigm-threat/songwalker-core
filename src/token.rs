@@ -15,6 +15,7 @@ pub enum Token {
     // Punctuation
     Star,       // *
     At,         // @
+    Caret,      // ^
     Slash,      // /
     Dot,        // .
     Semicolon,  // ;
@@ -74,6 +75,7 @@ pub fn token_to_string(token: &Token) -> String {
         Token::For => "for".into(),
         Token::Star => "*".into(),
         Token::At => "@".into(),
+        Token::Caret => "^".into(),
         Token::Slash => "/".into(),
         Token::Dot => ".".into(),
         Token::Semicolon => ";".into(),

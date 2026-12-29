@@ -299,24 +299,26 @@ impl Parser {
         self.expect(&Token::Track)?;
         let name = self.expect_ident()?;
         self.expect(&Token::LParen)?;
-        let params = self.parse_param_list()?;
+        let mut params = Vec::new();
+        let mut defaults = Vec::new();
+        if !self.check(&Token::RParen) {
+            loop {
+                let parameter = self.expect_ident()?;
+                if self.eat(&Token::Eq) {
+                    defaults.push((parameter.clone(), self.parse_expr()?));
+                }
+                params.push(parameter);
+                if !self.eat(&Token::Comma) {
+                    break;
+                }
+            }
+        }
         self.expect(&Token::RParen)?;
         self.expect(&Token::LBrace)?;
         let body = self.parse_track_body()?;
         self.expect(&Token::RBrace)?;
         let end_span = self.tokens[self.pos.saturating_sub(1)].span.end;
-        Ok(Statement::TrackDef { name, params, body, span_start: start_span, span_end: end_span })
-    }
-
-    fn parse_param_list(&mut self) -> Result<Vec<String>, ParseError> {
-        let mut params = Vec::new();
-        if !self.check(&Token::RParen) {
-            params.push(self.expect_ident()?);
-            while self.eat(&Token::Comma) {
-                params.push(self.expect_ident()?);
-            }
-        }
-        Ok(params)
+        Ok(Statement::TrackDef { name, params, defaults, body, span_start: start_span, span_end: end_span })
     }
 
     // ── Track Body ──────────────────────────────────────────
@@ -421,6 +423,8 @@ impl Parser {
             self.advance();
             let args = self.parse_call_args()?;
             self.expect(&Token::RParen)?;
+            let transpose = self.parse_transpose()?;
+            let transpose_end = transpose.as_ref().map(|_| self.tokens[self.pos - 1].span.end);
             let step = self.try_parse_duration()?;
             let end_span = self.tokens[self.pos.saturating_sub(1)].span.end;
             Ok(Statement::TrackCall {
@@ -428,6 +432,8 @@ impl Parser {
                 velocity,
                 play_duration,
                 args,
+                transpose,
+                transpose_end,
                 step,
                 span_start: start_span,
                 span_end: end_span,
@@ -483,6 +489,8 @@ impl Parser {
             self.advance();
             let args = self.parse_call_args()?;
             self.expect(&Token::RParen)?;
+            let transpose = self.parse_transpose()?;
+            let transpose_end = transpose.as_ref().map(|_| self.tokens[self.pos - 1].span.end);
             let step = self.try_parse_duration()?;
             let end_span = self.tokens[self.pos.saturating_sub(1)].span.end;
             Ok(TrackStatement::TrackCall {
@@ -490,6 +498,8 @@ impl Parser {
                 velocity,
                 play_duration,
                 args,
+                transpose,
+                transpose_end,
                 step,
                 span_start: start_span,
                 span_end: end_span,
@@ -503,6 +513,7 @@ impl Parser {
                     found: Token::Ident(name),
                 });
             }
+            let transpose = self.parse_transpose()?;
             let step = self.try_parse_duration()?;
             let end_span = self.tokens[self.pos.saturating_sub(1)].span.end;
             Ok(TrackStatement::NoteEvent {
@@ -510,6 +521,7 @@ impl Parser {
                 velocity,
                 audible_duration: play_duration,
                 step_duration: step,
+                transpose,
                 span_start: start_span,
                 span_end: end_span,
             })
@@ -593,6 +605,7 @@ impl Parser {
 
         // Parse optional modifiers on the whole chord
         let (velocity, audible_duration) = self.parse_modifiers()?;
+        let transpose = self.parse_transpose()?;
         let step_duration = self.try_parse_duration()?;
         let end_span = self.tokens[self.pos.saturating_sub(1)].span.end;
 
@@ -601,6 +614,7 @@ impl Parser {
             velocity,
             audible_duration,
             step_duration,
+            transpose,
             span_start: start_span,
             span_end: end_span,
         })
@@ -660,6 +674,14 @@ impl Parser {
     }
 
     // ── Modifiers ───────────────────────────────────────────
+
+    fn parse_transpose(&mut self) -> Result<Option<Expr>, ParseError> {
+        if self.eat(&Token::Caret) {
+            self.parse_expr().map(Some)
+        } else {
+            Ok(None)
+        }
+    }
 
     /// Parse optional `*velocity` and `@duration` modifiers.
     fn parse_modifiers(&mut self) -> Result<(Option<f64>, Option<DurationExpr>), ParseError> {
@@ -793,6 +815,11 @@ impl Parser {
 
     fn parse_expr(&mut self) -> Result<Expr, ParseError> {
         match self.peek() {
+            Token::Track => {
+                self.advance();
+                let property = self.parse_dotted_ident_rest("track".into())?;
+                Ok(Expr::PropertyAccess { object: "track".into(), property })
+            }
             Token::Minus => {
                 self.advance();
                 Ok(Expr::Number(-self.expect_number()?))

@@ -35,6 +35,8 @@ pub enum Statement {
     TrackDef {
         name: String,
         params: Vec<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        defaults: Vec<(String, Expr)>,
         body: Vec<TrackStatement>,
         span_start: usize,
         span_end: usize,
@@ -45,6 +47,10 @@ pub enum Statement {
         velocity: Option<f64>,
         play_duration: Option<DurationExpr>,
         args: Vec<Expr>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        transpose: Option<Expr>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        transpose_end: Option<usize>,
         step: Option<DurationExpr>,
         span_start: usize,
         span_end: usize,
@@ -114,6 +120,8 @@ pub enum TrackStatement {
         velocity: Option<f64>,
         audible_duration: Option<DurationExpr>,
         step_duration: Option<DurationExpr>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        transpose: Option<Expr>,
         /// Source byte offset (start).
         span_start: usize,
         /// Source byte offset (end).
@@ -126,6 +134,8 @@ pub enum TrackStatement {
         velocity: Option<f64>,
         audible_duration: Option<DurationExpr>,
         step_duration: Option<DurationExpr>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        transpose: Option<Expr>,
         /// Source byte offset (start).
         span_start: usize,
         /// Source byte offset (end).
@@ -159,6 +169,10 @@ pub enum TrackStatement {
         velocity: Option<f64>,
         play_duration: Option<DurationExpr>,
         args: Vec<Expr>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        transpose: Option<Expr>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        transpose_end: Option<usize>,
         step: Option<DurationExpr>,
         span_start: usize,
         span_end: usize,

@@ -7,7 +7,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
-use crate::compiler::{EditorOrigin, EndMode, EventKind, EventList, InstrumentConfig};
+use crate::compiler::{EditorOrigin, EndMode, EventKind, EventList, InstrumentConfig, TrackEffects};
 
 use super::chorus::Chorus;
 use super::composite::{CompositeInstrument, CompositeVoice};
@@ -184,6 +184,7 @@ struct ScheduledNote {
 struct VoiceRoute {
     placement: Option<usize>,
     instrument: Option<usize>,
+    effects: Option<usize>,
 }
 
 #[derive(Clone, PartialEq)]
@@ -397,8 +398,20 @@ impl StreamEffects {
         }
     }
 
-    fn process(&mut self, mono: f32) -> (f32, f32) {
-        let mut frame = (mono, mono);
+    fn for_track(settings: &TrackEffects, rate: f64, bpm: f64) -> Self {
+        let mix = settings.delay_mix.unwrap_or(0.0);
+        let seconds = settings.delay_beats.map_or(0.25, |beats| beats * 60.0 / bpm).clamp(0.001, 2.0);
+        let room = settings.room_mix.unwrap_or(0.0);
+        Self {
+            chorus: None,
+            delay: (mix > 0.0).then(|| Delay::with_params(rate, seconds, seconds, settings.delay_feedback.unwrap_or(0.25), mix)),
+            reverb: (room > 0.0).then(|| Reverb::with_params(rate, 0.5, 0.5, room)),
+            compressor: None,
+        }
+    }
+
+    fn process(&mut self, left: f32, right: f32) -> (f32, f32) {
+        let mut frame = (left, right);
         if let Some(chorus) = &mut self.chorus { frame = chorus.process(frame.0, frame.1); }
         if let Some(delay) = &mut self.delay { frame = delay.process(frame.0, frame.1); }
         if let Some(reverb) = &mut self.reverb { frame = reverb.process(frame.0, frame.1); }
@@ -432,6 +445,9 @@ pub struct RenderCursor {
     mixer: Mixer,
     effects: Option<StreamEffects>,
     effect_settings: Vec<(String, String)>,
+    track_effect_settings: Vec<(String, TrackEffects)>,
+    track_effects: Vec<StreamEffects>,
+    track_inputs: Vec<[f64; RenderCursor::BLOCK_SIZE]>,
     checkpoints: VecDeque<RenderCheckpoint>,
     loop_checkpoint: Option<RenderCheckpoint>,
     checkpoint_interval: usize,
@@ -443,6 +459,7 @@ struct RenderCheckpoint {
     next_note: usize,
     voices: Vec<RoutedVoice>,
     effects: Option<StreamEffects>,
+    track_effects: Vec<StreamEffects>,
 }
 
 impl RenderCursor {
@@ -507,24 +524,58 @@ impl RenderCursor {
 
             let count = end - self.position;
             self.mixer.clear(count);
+            for input in &mut self.track_inputs {
+                input[..count].fill(0.0);
+            }
             for voice in &mut self.voices {
-                for index in 0..count {
-                    self.mixer.add(index, voice.next_sample());
+                if let Some(bus) = voice.route.effects {
+                    for input in &mut self.track_inputs[bus][..count] {
+                        *input += voice.next_sample();
+                    }
+                } else {
+                    for index in 0..count {
+                        self.mixer.add(index, voice.next_sample());
+                    }
                 }
             }
             let range = self.position - start..end - start;
-            self.mixer.write_output(&mut output[range.clone()]);
-            if let Some(effects) = &mut self.effects {
-                for index in range {
-                    let mono = output[index] as f32;
-                    let (wet_left, wet_right) = effects.process(mono);
-                    output[index] = f64::from(wet_left);
+            if self.track_effects.is_empty() {
+                self.mixer.write_output(&mut output[range.clone()]);
+                if let Some(effects) = &mut self.effects {
+                    for index in range {
+                        let mono = output[index] as f32;
+                        let (wet_left, wet_right) = effects.process(mono, mono);
+                        output[index] = f64::from(wet_left);
+                        if let Some(right) = right.as_deref_mut() {
+                            right[index] = f64::from(wet_right);
+                        }
+                    }
+                } else if let Some(right) = right.as_deref_mut() {
+                    right[range.clone()].copy_from_slice(&output[range]);
+                }
+            } else {
+                for (index, destination) in range.enumerate() {
+                    let dry = self.mixer.sum_at(index);
+                    let mut left_sum = dry;
+                    let mut right_sum = dry;
+                    for (effects, input) in self.track_effects.iter_mut().zip(&self.track_inputs) {
+                        let sample = input[index] as f32;
+                        let (wet_left, wet_right) = effects.process(sample, sample);
+                        left_sum += f64::from(wet_left);
+                        right_sum += f64::from(wet_right);
+                    }
+                    let mut left_sample = self.mixer.master_sample(left_sum);
+                    let mut right_sample = self.mixer.master_sample(right_sum);
+                    if let Some(effects) = &mut self.effects {
+                        let (wet_left, wet_right) = effects.process(left_sample as f32, right_sample as f32);
+                        left_sample = f64::from(wet_left);
+                        right_sample = f64::from(wet_right);
+                    }
+                    output[destination] = left_sample;
                     if let Some(right) = right.as_deref_mut() {
-                        right[index] = f64::from(wet_right);
+                        right[destination] = right_sample;
                     }
                 }
-            } else if let Some(right) = right.as_deref_mut() {
-                right[range.clone()].copy_from_slice(&output[range]);
             }
             self.position = end;
             if self.position == next_checkpoint && self.position < self.total_samples {
@@ -542,7 +593,8 @@ impl RenderCursor {
         {
             return;
         }
-        if self.checkpoints.len() == Self::MAX_CHECKPOINTS {
+        let limit = (Self::MAX_CHECKPOINTS / (1 + self.track_effects.len())).max(1);
+        if self.checkpoints.len() == limit {
             self.checkpoints.pop_front();
         }
         self.checkpoints.push_back(self.checkpoint());
@@ -554,6 +606,7 @@ impl RenderCursor {
             next_note: self.next_note,
             voices: self.voices.clone(),
             effects: self.effects.clone(),
+            track_effects: self.track_effects.clone(),
         }
     }
 
@@ -575,6 +628,8 @@ impl RenderCursor {
     pub(crate) fn monitor_variant(&self) -> Self {
         let mut effects = self.effects.clone();
         if let Some(state) = &mut effects { state.clear(); }
+        let mut track_effects = self.track_effects.clone();
+        for state in &mut track_effects { state.clear(); }
         Self {
             engine: self.engine.clone(),
             scheduled: self.scheduled.clone(),
@@ -587,6 +642,9 @@ impl RenderCursor {
             mixer: Mixer::new(),
             effects,
             effect_settings: self.effect_settings.clone(),
+            track_effect_settings: self.track_effect_settings.clone(),
+            track_effects,
+            track_inputs: vec![[0.0; Self::BLOCK_SIZE]; self.track_inputs.len()],
             checkpoints: VecDeque::new(),
             loop_checkpoint: None,
             checkpoint_interval: self.checkpoint_interval,
@@ -603,6 +661,7 @@ impl RenderCursor {
     pub(crate) fn reuse_earlier_state(&mut self, previous: &Self, target: usize) {
         if self.monitor_mix != previous.monitor_mix || self.tuning_pitch != previous.tuning_pitch
             || self.effect_settings != previous.effect_settings
+            || self.track_effect_settings != previous.track_effect_settings
         {
             return;
         }
@@ -626,6 +685,7 @@ impl RenderCursor {
         self.next_note = saved.next_note;
         self.voices.clone_from(&saved.voices);
         self.effects.clone_from(&saved.effects);
+        self.track_effects.clone_from(&saved.track_effects);
     }
 
     pub(crate) fn set_monitor_mix(&mut self, audition: Option<&[u32]>, muted: &[u32], backing: f64) {
@@ -639,6 +699,13 @@ impl RenderCursor {
 
     fn apply_monitor_mix(&mut self, mix: MonitorMix) {
         if self.monitor_mix == mix { return; }
+        for (index, effects) in self.track_effects.iter_mut().enumerate() {
+            if self.scheduled.iter().any(|note| note.route.effects == Some(index)
+                && self.monitor_mix.gain(note.route) != mix.gain(note.route))
+            {
+                effects.clear();
+            }
+        }
         self.monitor_mix = mix;
         self.checkpoints.clear();
         self.loop_checkpoint = None;
@@ -670,6 +737,7 @@ impl RenderCursor {
             self.next_note = saved.next_note;
             self.voices.clone_from(&saved.voices);
             self.effects.clone_from(&saved.effects);
+            self.track_effects.clone_from(&saved.track_effects);
         } else if self.position > position {
             self.position = 0;
             self.next_note = 0;
@@ -677,6 +745,7 @@ impl RenderCursor {
             if let Some(effects) = &mut self.effects {
                 effects.clear();
             }
+            for effects in &mut self.track_effects { effects.clear(); }
         }
 
         let mut scratch = [0.0; Self::BLOCK_SIZE];
@@ -769,6 +838,19 @@ impl AudioEngine {
             (seconds * self.sample_rate) as usize
         };
 
+        let track_effect_settings: Vec<_> = event_list.events.iter().filter_map(|event| {
+            let EventKind::TrackEffects(settings) = &event.kind else { return None };
+            if settings.delay_mix.unwrap_or(0.0) <= 0.0 && settings.room_mix.unwrap_or(0.0) <= 0.0 {
+                return None;
+            }
+            Some((event.track_name.clone()?, settings.clone()))
+        }).collect();
+        let track_buses: HashMap<_, _> = track_effect_settings.iter().enumerate()
+            .map(|(index, (name, _))| (name.as_str(), index)).collect();
+        let track_effects: Vec<_> = track_effect_settings.iter()
+            .map(|(_, settings)| StreamEffects::for_track(settings, self.sample_rate, bpm)).collect();
+        let track_inputs = vec![[0.0; RenderCursor::BLOCK_SIZE]; track_effects.len()];
+
         // Collect note events with their sample timings
         let mut scheduled: Vec<ScheduledNote> = Vec::new();
         for (index, evt) in event_list.events.iter().enumerate() {
@@ -793,10 +875,11 @@ impl AudioEngine {
                         frequency: freq,
                         velocity: *velocity / 127.0,
                         instrument: instrument.clone(),
-                        route: origins.get(index).map_or_else(VoiceRoute::default, |origin| VoiceRoute {
-                            placement: origin.placement,
-                            instrument: origin.instrument,
-                        }),
+                        route: VoiceRoute {
+                            placement: origins.get(index).and_then(|origin| origin.placement),
+                            instrument: origins.get(index).and_then(|origin| origin.instrument),
+                            effects: evt.track_name.as_deref().and_then(|track| track_buses.get(track)).copied(),
+                        },
                     });
                 }
             }
@@ -811,7 +894,16 @@ impl AudioEngine {
             let EventKind::SetProperty { target, value } = &event.kind else { return None; };
             target.starts_with("song.").then(|| (target.clone(), value.clone()))
         }).collect();
-        let tail_seconds = if effects.as_ref().is_some_and(StreamEffects::has_tail) { 1.5 } else { 0.5 };
+        let tail_seconds = track_effect_settings.iter().fold(
+            if effects.as_ref().is_some_and(StreamEffects::has_tail) { 1.5_f64 } else { 0.5_f64 },
+            |tail, (_, settings)| {
+                if settings.delay_mix.unwrap_or(0.0) <= 0.0 { return tail.max(1.5); }
+                let delay = settings.delay_beats.map_or(0.25, |beats| beats * 60.0 / bpm);
+                let feedback = settings.delay_feedback.unwrap_or(0.25);
+                let repeats = (0.001_f64.ln() / feedback.ln()).ceil() + 1.0;
+                tail.max(1.5).max((delay * repeats).min(8.0))
+            },
+        );
         let effects_tail_samples = (tail_seconds * self.sample_rate) as usize;
 
         let total_samples = match event_list.end_mode {
@@ -862,6 +954,9 @@ impl AudioEngine {
             mixer: Mixer::new(),
             effects,
             effect_settings,
+            track_effect_settings,
+            track_effects,
+            track_inputs,
             checkpoints: VecDeque::new(),
             loop_checkpoint: None,
             checkpoint_interval: ((self.sample_rate * 15.0) as usize).max(1),
@@ -1006,7 +1101,7 @@ impl AudioEngine {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::compiler::{EndMode, Event, EventKind, EventList, InstrumentConfig};
+    use crate::compiler::{EndMode, Event, EventKind, EventList, InstrumentConfig, TrackEffects};
 
     fn make_simple_song() -> EventList {
         EventList {

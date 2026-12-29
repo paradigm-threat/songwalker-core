@@ -43,6 +43,43 @@ In an explicit-timing song, adjacent notes play at the current position. Spaces 
 
 A playable track can be a reusable chord, lead, or drum pattern. Give kits stable voice IDs and keep the songwriter’s aliases in the source. For example, kit.noteNames = { k: { voiceId: "kick", note: "C2" } } maps k to the kit’s kick trigger. A legacy key map can use k: "C2". Use a pinned library revision for published projects. Importing a kit’s suggestions writes the mapping into the song.
 
+## Pitch targets and track effects
+
+A pitch suffix moves the reference pitch of a note, a chord, or a track call. The first
+written note is the reference for a chord. A track uses its `track.root`, which defaults
+to A4. The suffix leaves velocity, gate, and wait unchanged.
+
+```songwalker
+song.timing = "explicit";
+const target = C4;
+
+phrase(target) 2;
+phrase()^G4 2;
+
+track phrase(pitch = track.root) {
+    track.root = A4;
+    track.transpose = pitch;
+    track.delayMix = 0.14;
+    track.delayBeats = 0.75;
+    track.delayFeedback = 0.28;
+    track.roomMix = 0.12;
+    A4@0.5 1
+    E5@0.5 1
+}
+```
+
+The first call plays C4 and G4. The suffix on the second call plays G4 and D5.
+`[A4 E5]^C4 1` plays C4 and G4 together. `A4^target 1` plays the target pitch
+as a single note. Named kit hits keep their original trigger keys.
+
+Declare `track.root` and `track.transpose` before the first note or nested call.
+Pitch changes are local to each invocation and inherited by its children. A
+call-site suffix takes precedence over that invocation's transpose assignment.
+
+Track effects apply to the notes emitted by that track definition. Its repeated
+calls share one delay and reverb state and can ring across call boundaries.
+Use `song.endMode = "tail"` for an ending that includes the effects.
+
 ## Features
 
 - **Minimalist notation** — `C4 /4` plays middle C for a quarter beat

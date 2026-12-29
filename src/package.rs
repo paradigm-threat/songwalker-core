@@ -1,7 +1,7 @@
 //! Versioned playback packages for finite SongWalker scores.
 
 use serde::{Deserialize, Serialize};
-use std::io::Read;
+use std::{collections::HashSet, io::Read};
 
 use crate::{
     compiler::{self, EventKind, EventList, InstrumentConfig, MAX_SCORE_EVENTS},
@@ -232,6 +232,7 @@ pub(crate) fn validate_score(score: &EventList) -> Result<(), String> {
     }
     let mut previous = 0.0;
     let mut last_release = 0.0f64;
+    let mut effect_tracks = HashSet::new();
     for event in &score.events {
         if !event.time.is_finite() || event.time < previous {
             return Err("Score events must be ordered by nonnegative beat position".into());
@@ -256,6 +257,29 @@ pub(crate) fn validate_score(score: &EventList) -> Result<(), String> {
                 let release =
                     timing.seconds_at(event.time + gate) + instrument.release.unwrap_or(0.3);
                 last_release = last_release.max(release);
+            }
+            EventKind::TrackEffects(effects) => {
+                let track = event.track_name.as_deref().filter(|name| !name.is_empty())
+                    .ok_or("Track effects require a track name")?;
+                if event.time != 0.0 || !effect_tracks.insert(track) {
+                    return Err(format!("Track '{track}' needs one set of effect settings at beat zero"));
+                }
+                if effect_tracks.len() > compiler::MAX_EFFECT_TRACKS {
+                    return Err(format!("At most {} tracks may have effects", compiler::MAX_EFFECT_TRACKS));
+                }
+                for (name, value, low, high) in [
+                    ("delayMix", effects.delay_mix, 0.0, 1.0),
+                    ("delayBeats", effects.delay_beats, 0.03125, 4.0),
+                    ("delayFeedback", effects.delay_feedback, 0.0, 0.85),
+                    ("roomMix", effects.room_mix, 0.0, 1.0),
+                ] {
+                    if value.is_some_and(|value| !(low..=high).contains(&value)) {
+                        return Err(format!("track.{name} must be in {low}..={high}"));
+                    }
+                }
+                if effects.delay_beats.is_some_and(|beats| timing.seconds_at(beats) > 2.0) {
+                    return Err(format!("Delay for track '{track}' must be at most two seconds at the selected tempo"));
+                }
             }
             EventKind::TrackStart { track_name, .. } => {
                 return Err(format!("Unresolved track '{track_name}' in finite score"));

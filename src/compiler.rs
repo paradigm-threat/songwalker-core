@@ -4,9 +4,10 @@ pub(crate) const MAX_SCORE_EVENTS: usize = 100_000;
 const MAX_TRACK_DEPTH: usize = 32;
 const MAX_EXPANSION_STEPS: usize = 200_000;
 const MAX_LOOP_ITERATIONS: usize = 10_000;
+pub(crate) const MAX_EFFECT_TRACKS: usize = 8;
 use serde::{Deserialize, Serialize};
 
-use crate::ast::*;
+use crate::{ast::*, dsp::engine::note_to_midi};
 
 // ── Song End Mode ───────────────────────────────────────────
 
@@ -149,8 +150,36 @@ pub enum EventKind {
     },
     /// Set a property.
     SetProperty { target: String, value: String },
+    /// A track's shared effect settings for every invocation of its definition.
+    TrackEffects(TrackEffects),
     /// Preset reference (for compile-time extraction / preloading).
     PresetRef { name: String },
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TrackEffects {
+    pub delay_mix: Option<f64>,
+    pub delay_beats: Option<f64>,
+    pub delay_feedback: Option<f64>,
+    pub room_mix: Option<f64>,
+}
+
+impl TrackEffects {
+    fn assign(&mut self, property: &str, value: f64) -> Result<(), String> {
+        let field = match property {
+            "track.delayMix" => &mut self.delay_mix,
+            "track.delayBeats" => &mut self.delay_beats,
+            "track.delayFeedback" => &mut self.delay_feedback,
+            "track.roomMix" => &mut self.room_mix,
+            _ => unreachable!("only track effect properties reach this method"),
+        };
+        if field.is_some_and(|previous| previous != value) {
+            return Err(format!("{property} must have one value per track definition"));
+        }
+        *field = Some(value);
+        Ok(())
+    }
 }
 
 // ── Cursor Context ──────────────────────────────────────────
@@ -184,6 +213,14 @@ pub(crate) struct EditorOrigin {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) alias: Option<String>,
     pub(crate) step: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) written_pitch: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) pitch_shift: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) track_shift: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) pitch_target: Option<String>,
     pub(crate) generated: bool,
 }
 
@@ -226,6 +263,8 @@ pub(crate) struct EditorPlacement {
     end_beat: f64,
     parent: Option<usize>,
     generated: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pitch_shift: Option<i32>,
 }
 
 struct LocatedEvent {
@@ -274,6 +313,10 @@ struct CompileCtx {
     /// Song-level const bindings: `const name = Oscillator({...})`.
     consts: HashMap<String, ResolvedInstrument>,
     numbers: HashMap<String, f64>,
+    pitches: HashMap<String, i32>,
+    param_pitches: HashMap<String, i32>,
+    pitch: PitchScope,
+    track_effects: BTreeMap<String, TrackEffects>,
     track_stack: Vec<String>,
     expansion_steps: usize,
     /// Active parameter bindings during track body compilation.
@@ -287,7 +330,30 @@ struct CompileCtx {
 struct TrackDef {
     name: String,
     params: Vec<String>,
+    defaults: Vec<(String, Expr)>,
     body: Vec<TrackStatement>,
+}
+
+#[derive(Clone, Copy)]
+struct PitchScope {
+    root: i32,
+    root_span: Option<usize>,
+    transpose_span: Option<usize>,
+    inherited: i32,
+    local: i32,
+    forced: Option<i32>,
+}
+
+impl Default for PitchScope {
+    fn default() -> Self {
+        Self { root: 69, root_span: None, transpose_span: None, inherited: 0, local: 0, forced: None }
+    }
+}
+
+impl PitchScope {
+    fn offset(self) -> i32 {
+        self.inherited + self.forced.unwrap_or(self.local)
+    }
 }
 
 impl CompileCtx {
@@ -309,6 +375,10 @@ impl CompileCtx {
             track_defs: Vec::new(),
             consts: HashMap::new(),
             numbers: HashMap::new(),
+            pitches: HashMap::new(),
+            param_pitches: HashMap::new(),
+            pitch: PitchScope::default(),
+            track_effects: BTreeMap::new(),
             track_stack: Vec::new(),
             expansion_steps: 0,
             param_bindings: HashMap::new(),
@@ -372,6 +442,25 @@ impl CompileCtx {
         Ok((hit.note.clone(), Some(token.into())))
     }
 
+    fn note_transpose(&self, written: &str, alias: Option<&str>, target: &Option<Expr>) -> Result<i32, String> {
+        let Some(target) = target else { return Ok(0) };
+        if alias.is_some() {
+            return Err("Named drum hits cannot use ^pitch".into());
+        }
+        let written = note_to_midi(written).ok_or_else(|| format!("Invalid pitch '{written}'"))?;
+        Ok(require_pitch(self, target)? - checked_pitch(written)?)
+    }
+}
+
+impl EditorOrigin {
+    fn set_pitch(&mut self, written: String, shift: i32, track_shift: i32, target: &Option<Expr>) {
+        if shift != 0 || target.is_some() {
+            self.written_pitch = Some(written);
+            self.pitch_shift = Some(shift);
+        }
+        self.track_shift = (track_shift != 0).then_some(track_shift);
+        self.pitch_target = target.as_ref().map(expr_to_string);
+    }
 }
 
 /// Convert a DurationExpr to a beat count.
@@ -425,15 +514,19 @@ fn compile_internal(program: &Program, editor: bool) -> Result<EditorScore, Stri
     // First pass: collect track definitions.
     for stmt in &program.statements {
         if let Statement::TrackDef {
-            name, params, body, ..
+            name, params, defaults, body, ..
         } = stmt
         {
             if !definitions.insert(name) {
                 return Err(format!("Duplicate track '{name}'"));
             }
+            if params.iter().collect::<HashSet<_>>().len() != params.len() {
+                return Err(format!("Duplicate parameter in track '{name}'"));
+            }
             ctx.track_defs.push(TrackDef {
                 name: name.clone(),
                 params: params.clone(),
+                defaults: defaults.clone(),
                 body: body.clone(),
             });
         }
@@ -444,6 +537,10 @@ fn compile_internal(program: &Program, editor: bool) -> Result<EditorScore, Stri
         compile_statement(&mut ctx, stmt)?;
     }
 
+    ctx.events.extend(std::mem::take(&mut ctx.track_effects).into_iter().map(|(track, effects)| LocatedEvent {
+        event: Event { time: 0.0, kind: EventKind::TrackEffects(effects), track_name: Some(track) },
+        origin: EditorOrigin::default(),
+    }));
     ctx.events.sort_by(|a, b| a.event.time.total_cmp(&b.event.time));
     let mut events = Vec::with_capacity(ctx.events.len());
     let mut origins = Vec::new();
@@ -480,12 +577,14 @@ fn compile_statement(ctx: &mut CompileCtx, stmt: &Statement) -> Result<(), Strin
             velocity,
             play_duration,
             args,
+            transpose,
             step,
             span_start,
             span_end,
-        } => inline_track_call(ctx, name, velocity, play_duration, args, step, [*span_start, *span_end]),
+            ..
+        } => inline_track_call(ctx, name, velocity, play_duration, args, transpose, step, [*span_start, *span_end]),
         Statement::ConstDecl { name, value, .. } => {
-            if ctx.consts.contains_key(name) || ctx.numbers.contains_key(name) {
+            if ctx.consts.contains_key(name) || ctx.numbers.contains_key(name) || ctx.pitches.contains_key(name) {
                 return Err(format!("Duplicate constant '{name}'"));
             }
             if let Some(number) = numeric_value(ctx, value) {
@@ -493,6 +592,10 @@ fn compile_statement(ctx: &mut CompileCtx, stmt: &Statement) -> Result<(), Strin
                     return Err(format!("Constant '{name}' must be finite"));
                 }
                 ctx.numbers.insert(name.clone(), number);
+                return Ok(());
+            }
+            if let Some(pitch) = pitch_value(ctx, value) {
+                ctx.pitches.insert(name.clone(), checked_pitch(pitch)?);
                 return Ok(());
             }
             let instrument = bind_instrument(ctx, value, || (format!("const:{name}"), Some(name.clone())))?;
@@ -517,6 +620,76 @@ fn numeric_value(ctx: &CompileCtx, expr: &Expr) -> Option<f64> {
         Expr::Identifier(name) => ctx.numbers.get(name).copied(),
         _ => None,
     }
+}
+
+fn pitch_value(ctx: &CompileCtx, expr: &Expr) -> Option<i32> {
+    match expr {
+        Expr::Identifier(name) if !ctx.param_bindings.contains_key(name) => {
+            ctx.param_pitches.get(name).copied()
+                .or_else(|| ctx.pitches.get(name).copied())
+                .or_else(|| if ctx.consts.contains_key(name) { None } else { note_to_midi(name) })
+        }
+        Expr::PropertyAccess { property, .. } if property == "track.root" => Some(ctx.pitch.root),
+        _ => None,
+    }
+}
+
+fn checked_pitch(pitch: i32) -> Result<i32, String> {
+    if (0..=127).contains(&pitch) {
+        Ok(pitch)
+    } else {
+        Err(format!("Pitch {pitch} falls outside MIDI note range 0..127"))
+    }
+}
+
+fn require_pitch(ctx: &CompileCtx, expr: &Expr) -> Result<i32, String> {
+    checked_pitch(pitch_value(ctx, expr).ok_or_else(|| format!("Expected a pitch, found {}", expr_to_string(expr)))?)
+}
+
+fn track_pitch_scope(ctx: &CompileCtx, body: &[TrackStatement]) -> Result<PitchScope, String> {
+    let mut scope = PitchScope { inherited: ctx.pitch.offset(), ..PitchScope::default() };
+    let mut in_header = true;
+    for statement in body {
+        match statement {
+            TrackStatement::Assignment { target, value, span_start, .. } if target == "track.root" => {
+                if !in_header || scope.root_span.is_some() {
+                    return Err("Set track.root once before the track's notes or calls".into());
+                }
+                let pitch = match value {
+                    Expr::Identifier(name) => ctx.pitches.get(name).copied().or_else(|| note_to_midi(name)),
+                    _ => None,
+                }.ok_or_else(|| "track.root needs a written pitch or pitch constant".to_string())?;
+                scope.root = checked_pitch(pitch)?;
+                scope.root_span = Some(*span_start);
+            }
+            TrackStatement::Assignment { target, span_start, .. } if target == "track.transpose" => {
+                if !in_header || scope.transpose_span.is_some() {
+                    return Err("Set track.transpose once before the track's notes or calls".into());
+                }
+                scope.transpose_span = Some(*span_start);
+            }
+            TrackStatement::Assignment { .. } | TrackStatement::Comment(_) => {}
+            _ => in_header = false,
+        }
+    }
+    Ok(scope)
+}
+
+fn pitch_for_call_default(ctx: &CompileCtx, expr: &Expr, root: i32) -> Result<i32, String> {
+    match expr {
+        Expr::PropertyAccess { property, .. } if property == "track.root" => Ok(root),
+        _ => require_pitch(ctx, expr),
+    }
+}
+
+fn midi_pitch(pitch: i32) -> String {
+    const NAMES: [&str; 12] = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"];
+    format!("{}{}", NAMES[(pitch % 12) as usize], pitch / 12 - 1)
+}
+
+fn sounding_pitch(written: &str, shift: i32) -> Result<String, String> {
+    let midi = checked_pitch(note_to_midi(written).ok_or_else(|| format!("Invalid pitch '{written}'"))?)?;
+    if shift == 0 { Ok(written.into()) } else { Ok(midi_pitch(checked_pitch(midi + shift)?)) }
 }
 
 fn oscillator(ctx: &CompileCtx, argument: Option<&Expr>) -> Result<InstrumentConfig, String> {
@@ -720,6 +893,17 @@ fn compile_assignment(ctx: &mut CompileCtx, target: &str, value: &Expr, start: u
                 value: value.to_string(),
             })?;
         }
+        "track.delayMix" | "track.delayBeats" | "track.delayFeedback" | "track.roomMix" => {
+            let track = ctx.current_track_name.as_ref().ok_or_else(|| format!("{target} must be inside a track"))?;
+            let value = numeric_value(ctx, value).ok_or_else(|| format!("{target} needs a number"))?;
+            ctx.track_effects.entry(track.clone()).or_default().assign(target, value)?;
+        }
+        "track.root" if ctx.pitch.root_span == Some(start) => {}
+        "track.root" => return Err("Set track.root once at the start of a track".into()),
+        "track.transpose" if ctx.pitch.transpose_span == Some(start) => {
+            ctx.pitch.local = require_pitch(ctx, value)? - ctx.pitch.root;
+        }
+        "track.transpose" => return Err("Set track.transpose once at the start of a track".into()),
         "track.noteLength" | "track.duration" => {
             ctx.default_note_length = match value {
                 Expr::DurationLit(duration) => duration_to_beats(duration, ctx.default_note_length),
@@ -764,6 +948,7 @@ fn inline_track_call(
     velocity: &Option<f64>,
     play_duration: &Option<DurationExpr>,
     args: &[Expr],
+    transpose: &Option<Expr>,
     step: &Option<DurationExpr>,
     source: [usize; 2],
 ) -> Result<(), String> {
@@ -774,13 +959,13 @@ fn inline_track_call(
             "Track nesting or recursion exceeds the budget at '{name}'"
         ));
     }
-    let (params, body) = ctx
+    let (params, defaults, body) = ctx
         .track_defs
         .iter()
         .find(|track| track.name == name)
-        .map(|track| (track.params.clone(), track.body.clone()))
+        .map(|track| (track.params.clone(), track.defaults.clone(), track.body.clone()))
         .ok_or_else(|| format!("Unknown track '{name}'"))?;
-    if args.len() != params.len() {
+    if args.len() > params.len() {
         return Err(format!(
             "Track '{name}' expects {} arguments, found {}",
             params.len(),
@@ -792,13 +977,33 @@ fn inline_track_call(
     let note_length = ctx.default_note_length;
     let instrument = ctx.current_instrument.clone();
     let bindings = ctx.param_bindings.clone();
+    let pitches = ctx.param_pitches.clone();
+    let pitch = ctx.pitch;
+    let mut scope = track_pitch_scope(ctx, &body)?;
+    scope.forced = transpose.as_ref().map(|target| require_pitch(ctx, target).map(|target| target - scope.root)).transpose()?;
     let track_name = ctx.current_track_name.replace(name.to_string());
     let mut params_for_call = bindings.clone();
-    for (index, (param, arg)) in params.iter().zip(args).enumerate() {
-        let instrument = bind_instrument(ctx, arg, || (format!("argument:{}:{index}", source[0]), None))?;
-        params_for_call.insert(param.clone(), instrument);
+    let mut pitches_for_call = pitches.clone();
+    for (index, param) in params.iter().enumerate() {
+        if let Some(arg) = args.get(index) {
+            if let Some(pitch) = pitch_value(ctx, arg) {
+                params_for_call.remove(param);
+                pitches_for_call.insert(param.clone(), checked_pitch(pitch)?);
+            } else {
+                pitches_for_call.remove(param);
+                let instrument = bind_instrument(ctx, arg, || (format!("argument:{}:{index}", source[0]), None))?;
+                params_for_call.insert(param.clone(), instrument);
+            }
+        } else {
+            let (_, default) = defaults.iter().find(|(name, _)| name == param)
+                .ok_or_else(|| format!("Track '{name}' is missing argument '{param}'"))?;
+            params_for_call.remove(param);
+            pitches_for_call.insert(param.clone(), pitch_for_call_default(ctx, default, scope.root)?);
+        }
     }
     ctx.param_bindings = params_for_call;
+    ctx.param_pitches = pitches_for_call;
+    ctx.pitch = scope;
     let gate = play_duration
         .as_ref()
         .map(|duration| duration_to_beats(duration, note_length));
@@ -823,6 +1028,7 @@ fn inline_track_call(
             end_beat: cursor,
             parent,
             generated: ctx.loop_depth > 0,
+            pitch_shift: None,
         });
         id
     });
@@ -883,6 +1089,7 @@ fn inline_track_call(
             }
         }
         placements[id].end_beat = end;
+        placements[id].pitch_shift = (ctx.pitch.offset() != 0).then_some(ctx.pitch.offset());
     }
     ctx.active_placement = parent;
     ctx.max_cursor = ctx.max_cursor.max(ctx.cursor);
@@ -890,6 +1097,8 @@ fn inline_track_call(
     ctx.default_note_length = note_length;
     ctx.current_instrument = instrument;
     ctx.param_bindings = bindings;
+    ctx.param_pitches = pitches;
+    ctx.pitch = pitch;
     ctx.current_track_name = track_name;
     Ok(())
 }
@@ -932,13 +1141,18 @@ fn compile_track_statement(ctx: &mut CompileCtx, stmt: &TrackStatement) -> Resul
             velocity,
             audible_duration,
             step_duration,
+            transpose,
             span_start,
             span_end,
         } => {
             let vel = velocity.unwrap_or(100.0);
             let audible = ctx.resolve_duration(audible_duration);
             let step = ctx.resolve_step(step_duration);
-            let (pitch, alias) = ctx.resolve_note(pitch, *span_start)?;
+            let (written, alias) = ctx.resolve_note(pitch, *span_start)?;
+            let local = ctx.note_transpose(&written, alias.as_deref(), transpose)?;
+            let track_shift = if alias.is_some() { 0 } else { ctx.pitch.offset() };
+            let shift = track_shift + local;
+            let pitch = sounding_pitch(&written, shift)?;
             valid_duration(audible)?;
             valid_duration(step)?;
 
@@ -953,6 +1167,7 @@ fn compile_track_statement(ctx: &mut CompileCtx, stmt: &TrackStatement) -> Resul
             if let Some(event) = ctx.events.last_mut() {
                 event.origin.step = Some(step);
                 event.origin.alias = alias;
+                event.origin.set_pitch(written, shift, track_shift, transpose);
             }
             ctx.cursor += step;
             Ok(())
@@ -962,6 +1177,7 @@ fn compile_track_statement(ctx: &mut CompileCtx, stmt: &TrackStatement) -> Resul
             velocity,
             audible_duration,
             step_duration,
+            transpose,
             span_start,
             span_end,
         } => {
@@ -969,6 +1185,14 @@ fn compile_track_statement(ctx: &mut CompileCtx, stmt: &TrackStatement) -> Resul
                 .as_ref()
                 .map(|d| duration_to_beats(d, ctx.default_note_length));
 
+            let local = match transpose {
+                Some(_) => {
+                    let first = notes.first().ok_or("A transposed chord must contain a note")?;
+                    let (written, alias) = ctx.resolve_note(&first.pitch, first.span_start)?;
+                    ctx.note_transpose(&written, alias.as_deref(), transpose)?
+                }
+                None => 0,
+            };
             for (member, note) in notes.iter().enumerate() {
                 let note_dur = note
                     .audible_duration
@@ -978,7 +1202,13 @@ fn compile_track_statement(ctx: &mut CompileCtx, stmt: &TrackStatement) -> Resul
                     .unwrap_or(ctx.default_note_length);
 
                 valid_duration(note_dur)?;
-                let (pitch, alias) = ctx.resolve_note(&note.pitch, note.span_start)?;
+                let (written, alias) = ctx.resolve_note(&note.pitch, note.span_start)?;
+                if alias.is_some() && transpose.is_some() {
+                    return Err("A chord with a named drum hit cannot use ^pitch".into());
+                }
+                let track_shift = if alias.is_some() { 0 } else { ctx.pitch.offset() };
+                let shift = track_shift + local;
+                let pitch = sounding_pitch(&written, shift)?;
                 ctx.emit(EventKind::Note {
                     pitch,
                     velocity: note.velocity.or(*velocity).unwrap_or(100.0),
@@ -991,6 +1221,7 @@ fn compile_track_statement(ctx: &mut CompileCtx, stmt: &TrackStatement) -> Resul
                 origin.chord_member = Some(member);
                 origin.member_span = Some([note.span_start, note.span_end]);
                 origin.alias = alias;
+                origin.set_pitch(written, shift, track_shift, transpose);
             }
 
             let step = ctx.resolve_step(step_duration);
@@ -1025,10 +1256,12 @@ fn compile_track_statement(ctx: &mut CompileCtx, stmt: &TrackStatement) -> Resul
             velocity,
             play_duration,
             args,
+            transpose,
             step,
             span_start,
             span_end,
-        } => inline_track_call(ctx, name, velocity, play_duration, args, step, [*span_start, *span_end]),
+            ..
+        } => inline_track_call(ctx, name, velocity, play_duration, args, transpose, step, [*span_start, *span_end]),
         TrackStatement::Comment(_) => Ok(()),
     }
 }
@@ -1065,12 +1298,13 @@ pub fn cursor_context(source: &str, cursor_byte_offset: usize) -> Result<CursorC
     // First pass: collect track definitions.
     for stmt in &program.statements {
         if let Statement::TrackDef {
-            name, params, body, ..
+            name, params, defaults, body, ..
         } = stmt
         {
             ctx.track_defs.push(TrackDef {
                 name: name.clone(),
                 params: params.clone(),
+                defaults: defaults.clone(),
                 body: body.clone(),
             });
         }
@@ -1086,9 +1320,14 @@ pub fn cursor_context(source: &str, cursor_byte_offset: usize) -> Result<CursorC
         }
 
         // Cursor is inside a track definition — descend into body.
-        if let Statement::TrackDef { body, name, .. } = stmt {
+        if let Statement::TrackDef { body, name, defaults, .. } = stmt {
             if cursor_byte_offset <= se {
                 ctx.current_track_name = Some(name.clone());
+                ctx.pitch = track_pitch_scope(&ctx, body)?;
+                for (param, default) in defaults {
+                    let pitch = pitch_for_call_default(&ctx, default, ctx.pitch.root)?;
+                    ctx.param_pitches.insert(param.clone(), pitch);
+                }
                 cursor_walk_track_body(&mut ctx, body, cursor_byte_offset)?;
                 extract_bpm_tuning(&ctx.events, &mut bpm, &mut tuning);
                 return Ok(build_cursor_context(&ctx, bpm, tuning));

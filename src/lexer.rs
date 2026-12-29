@@ -135,6 +135,10 @@ impl Lexer {
                 self.advance();
                 Ok(self.spanned(Token::Star, start))
             }
+            '^' => {
+                self.advance();
+                Ok(self.spanned(Token::Caret, start))
+            }
             '@' => {
                 self.advance();
                 Ok(self.spanned(Token::At, start))
