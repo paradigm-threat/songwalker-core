@@ -181,6 +181,8 @@ impl Parser {
             {
                 self.parse_when()
             }
+            Token::LBracket | Token::Number(_) | Token::Dot | Token::Slash | Token::StringLit(_) =>
+                self.parse_track_statement().map(Statement::Root),
             Token::Ident(_) => self.parse_ident_statement(false),
             _ => Err(ParseError::UnexpectedToken {
                 expected: "statement (track, const, identifier, or comment)".into(),
@@ -303,10 +305,11 @@ impl Parser {
         }
         self.expect(&Token::RParen)?;
         self.expect(&Token::LBrace)?;
+        let body_start = self.tokens[self.pos - 1].span.end;
         let body = self.parse_track_body()?;
         self.expect(&Token::RBrace)?;
         let end_span = self.tokens[self.pos.saturating_sub(1)].span.end;
-        Ok(Statement::TrackDef { name, params, defaults, body, span_start: start_span, span_end: end_span })
+        Ok(Statement::TrackDef { name, params, defaults, body, body_start, span_start: start_span, span_end: end_span })
     }
 
     // ── Track Body ──────────────────────────────────────────
@@ -349,7 +352,7 @@ impl Parser {
                     text, pitch, velocity, audible_duration, step_duration, span_start, span_end,
                 })
             }
-            Token::Number(_) => {
+            Token::Number(_) | Token::Slash => {
                 // Standalone number = rest
                 let start_span = self.span().start;
                 let dur = self.parse_duration_expr()?;
@@ -395,7 +398,7 @@ impl Parser {
         let name = self.expect_ident()?;
 
         // Check for assignment: `name.prop = value` or `name = value`
-        if self.check(&Token::Dot) {
+        if self.check(&Token::Dot) && self.assignment_follows() {
             let target = self.parse_dotted_ident_rest(name)?;
             self.expect(&Token::Eq)?;
             let value = self.parse_expr()?;
@@ -437,6 +440,14 @@ impl Parser {
                 span_start: start_span,
                 span_end: end_span,
             })
+        } else if crate::dsp::engine::note_to_midi(&name).is_some() {
+            let transpose = self.parse_transpose()?;
+            let step_duration = self.try_parse_duration()?;
+            let span_end = self.tokens[self.pos - 1].span.end;
+            Ok(Statement::Root(TrackStatement::NoteEvent {
+                pitch: name, velocity, audible_duration: play_duration, step_duration, transpose,
+                span_start: start_span, span_end,
+            }))
         } else {
             Err(ParseError::UnexpectedToken {
                 expected: "( for track call, or = for assignment".into(),

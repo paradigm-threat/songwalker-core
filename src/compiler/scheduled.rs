@@ -310,6 +310,17 @@ pub(super) fn compile(ctx: &mut CompileCtx, program: &Program) -> Result<(), Str
 }
 
 impl<'a> Timeline<'a> {
+    fn trace(&self, ctx: &mut CompileCtx, call: &Call<'_>, span: (usize, usize),
+        beat: f64, tempo: f64, tuning: f64, instrument: Option<usize>, generated: bool)
+    {
+        if ctx.placements.is_some() && span.0 != usize::MAX {
+            ctx.source_timing.push(SourceTiming {
+                span_start: span.0, span_end: span.1, placement: call.placement, beat,
+                end: moment(call.at), tempo, tuning, instrument, generated,
+            });
+        }
+    }
+
     fn step(&mut self, ctx: &mut CompileCtx, call: &mut Call<'a>) -> Result<bool, String> {
         ctx.max_cursor = ctx.max_cursor.max(call.at);
         if let (Some(id), Some(placements)) = (call.placement, &mut ctx.placements) {
@@ -327,12 +338,20 @@ impl<'a> Timeline<'a> {
             }
         }
         call.enter(ctx);
+        let (beat, tempo, tuning, instrument) = (call.at, call.state.tempo, call.state.tuning, call.state.instrument.origin);
         if call.name.is_none() {
             let Some(statement) = self.program.statements.get(call.root_index) else {
                 return Ok(false);
             };
             call.root_index += 1;
             match statement {
+                Statement::Root(statement) => {
+                    let start = ctx.events.len();
+                    let cursor = ctx.cursor;
+                    compile_track_statement(ctx, statement)?;
+                    call.at += call.beats(ctx.cursor - cursor, self.reference_bpm)?;
+                    self.resolve_notes(ctx, call, start)?;
+                }
                 Statement::Assignment {
                     target,
                     value,
@@ -383,6 +402,7 @@ impl<'a> Timeline<'a> {
                 }
                 _ => compile_statement(ctx, statement)?,
             }
+            self.trace(ctx, call, statement.span(), beat, tempo, tuning, instrument, false);
             call.save(ctx);
             return Ok(true);
         }
@@ -391,6 +411,7 @@ impl<'a> Timeline<'a> {
             return Ok(false);
         };
         ctx.loop_depth = call.bodies.len().saturating_sub(1);
+        let generated = ctx.loop_depth > 0;
         match statement {
             TrackStatement::ForLoop {
                 init,
@@ -448,6 +469,7 @@ impl<'a> Timeline<'a> {
                 self.resolve_notes(ctx, call, start)?;
             }
         }
+        self.trace(ctx, call, statement.span(), beat, tempo, tuning, instrument, generated);
         call.save(ctx);
         Ok(true)
     }

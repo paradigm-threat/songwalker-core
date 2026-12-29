@@ -368,10 +368,24 @@ struct LocatedEvent {
     origin: EditorOrigin,
 }
 
+#[derive(Debug, Serialize)]
+pub(crate) struct SourceTiming {
+    pub span_start: usize,
+    pub span_end: usize,
+    pub placement: Option<usize>,
+    pub beat: f64,
+    pub end: f64,
+    pub tempo: f64,
+    pub tuning: f64,
+    pub instrument: Option<usize>,
+    pub generated: bool,
+}
+
 pub(crate) struct EditorScore {
     pub libraries: Vec<crate::libraries::SampleLibrary>,
     pub score: EventList,
     pub cursor_beat: f64,
+    pub source_timing: Vec<SourceTiming>,
     pub origins: Vec<EditorOrigin>,
     pub placements: Vec<EditorPlacement>,
     pub instruments: Vec<EditorInstrument>,
@@ -401,6 +415,7 @@ struct CompileCtx {
     /// Collected events.
     events: Vec<LocatedEvent>,
     placements: Option<Vec<EditorPlacement>>,
+    source_timing: Vec<SourceTiming>,
     active_placement: Option<usize>,
     loop_depth: usize,
     /// Track definitions available for lookup.
@@ -458,6 +473,7 @@ impl CompileCtx {
             current_track_name: None,
             events: Vec::new(),
             placements: None,
+            source_timing: Vec::new(),
             active_placement: None,
             loop_depth: 0,
             consts: HashMap::new(),
@@ -631,7 +647,7 @@ fn compile_internal(program: &Program, editor: bool) -> Result<EditorScore, Stri
         end_mode: ctx.end_mode,
     };
     crate::package::validate_score(&score)?;
-    Ok(EditorScore { score, libraries, cursor_beat: ctx.cursor, origins, placements: ctx.placements.unwrap_or_default(), instruments: ctx.instruments, kit_bindings: ctx.kit_bindings.into_iter().collect() })
+    Ok(EditorScore { score, libraries, cursor_beat: ctx.cursor, source_timing: ctx.source_timing, origins, placements: ctx.placements.unwrap_or_default(), instruments: ctx.instruments, kit_bindings: ctx.kit_bindings.into_iter().collect() })
 }
 
 /// Compatibility entry point for the editor. Editor and playback validate identically.
@@ -647,7 +663,7 @@ fn compile_statement(ctx: &mut CompileCtx, stmt: &Statement) -> Result<(), Strin
             Ok(())
         }
         Statement::TrackCall { name, .. } if name == "library" => Ok(()),
-        Statement::TrackCall { .. } => Err("Call outside the scheduler".into()),
+        Statement::TrackCall { .. } | Statement::Root(_) => Err("Musical statement outside the scheduler".into()),
         Statement::ConstDecl { name, value, .. } => {
             if ctx.consts.contains_key(name) || ctx.numbers.contains_key(name) || ctx.pitches.contains_key(name) {
                 return Err(format!("Duplicate constant '{name}'"));
