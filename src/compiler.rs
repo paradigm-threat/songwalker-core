@@ -9,7 +9,9 @@ pub(crate) const MAX_EFFECTS_PER_ROUTE: usize = 8;
 pub(crate) const MAX_ROUTE_BUFFER_SECONDS: f64 = 64.0;
 use serde::{Deserialize, Serialize};
 
-use crate::{ast::*, dsp::engine::note_to_midi};
+use crate::{ast::*, dsp::engine::note_to_midi, vocal::{
+    VocalCue, VocalOverlap, VocalPreset, VocalRelease, VocalSettings,
+}};
 
 mod scheduled;
 
@@ -82,6 +84,12 @@ pub struct InstrumentConfig {
     /// Preset reference name (from `loadPreset("name")`).
     /// Used for compile-time extraction and runtime preloading.
     pub preset_ref: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub voice: Option<VocalSettings>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub voice_id: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub voice_cue: Option<VocalCue>,
 }
 
 impl Default for InstrumentConfig {
@@ -103,6 +111,9 @@ impl Default for InstrumentConfig {
             detune: None,
             mixer: None,
             preset_ref: None,
+            voice: None,
+            voice_id: None,
+            voice_cue: None,
         }
     }
 }
@@ -718,9 +729,9 @@ fn bind_instrument(
     if matches!(expr, Expr::PropertyAccess { property, .. } if property == "song.instrument") {
         return ctx.song_instrument.clone().ok_or_else(|| "No song instrument has been set".into());
     }
-    let config = evaluate_instrument_expr(ctx, expr)?;
+    let mut config = evaluate_instrument_expr(ctx, expr)?;
     let (mut key, binding) = identification();
-    let origin = ctx.placements.is_some().then(|| {
+    let origin = (ctx.placements.is_some() || config.voice.is_some()).then(|| {
         let name = binding.clone();
         if name.is_none() {
             let scope = ctx.current_track_name.as_deref().unwrap_or("$song");
@@ -738,13 +749,61 @@ fn bind_instrument(
             id
         })
     });
+    if config.voice.is_some() { config.voice_id = origin; }
     Ok(ResolvedInstrument { config, origin, binding })
+}
+
+fn voice_settings(ctx: &CompileCtx, argument: Option<&Expr>) -> Result<VocalSettings, String> {
+    let mut voice = VocalSettings::default();
+    let Some(argument) = argument else { return Ok(voice) };
+    let Expr::ObjectLit(fields) = argument else { return Err("Voice expects a configuration object".into()) };
+    let mut names = HashSet::new();
+    for (field, value) in fields {
+        if !names.insert(field) { return Err(format!("Duplicate Voice property '{field}'")); }
+        let quoted = if let Expr::StringLit(value) = value { value.as_str() } else { "" };
+        match field.as_str() {
+            "preset" => voice.preset = match quoted {
+                "soft" => VocalPreset::Soft,
+                "bright" => VocalPreset::Bright,
+                "robot" => VocalPreset::Robot,
+                _ => return Err("Voice preset must be soft, bright, or robot".into()),
+            },
+            "overlap" => voice.overlap = match quoted {
+                "polyphonic" => VocalOverlap::Polyphonic,
+                "hold" => VocalOverlap::Hold,
+                "retrigger" => VocalOverlap::Retrigger,
+                _ => return Err("Voice overlap must be polyphonic, hold, or retrigger".into()),
+            },
+            "release" => voice.release = match quoted {
+                "natural" => VocalRelease::Natural,
+                "gate" => VocalRelease::Gate,
+                _ => return Err("Voice release must be natural or gate".into()),
+            },
+            "gain" | "formantScale" | "breath" => {
+                let number = numeric_value(ctx, value).ok_or_else(|| format!("Voice '{field}' needs a number"))?;
+                match field.as_str() {
+                    "gain" => voice.gain = number,
+                    "formantScale" => voice.formant_scale = number,
+                    _ => voice.breath = number,
+                }
+            }
+            _ => return Err(format!("Unknown Voice property '{field}'")),
+        }
+    }
+    voice.validate()?;
+    Ok(voice)
 }
 
 fn evaluate_instrument_expr(ctx: &CompileCtx, expr: &Expr) -> Result<InstrumentConfig, String> {
     match expr {
         Expr::FunctionCall { function, args } if function == "Oscillator" && args.len() <= 1 => {
             oscillator(ctx, args.first())
+        }
+        Expr::FunctionCall { function, args } if function == "Voice" && args.len() <= 1 => {
+            Ok(InstrumentConfig {
+                voice: Some(voice_settings(ctx, args.first())?),
+                ..Default::default()
+            })
         }
         Expr::FunctionCall { function, args } if function == "loadPreset" => {
             let Some(Expr::StringLit(name)) = args.first() else {
@@ -902,6 +961,32 @@ fn loop_range(init: &str, condition: &str, update: &str) -> Result<std::ops::Ran
 fn compile_track_statement(ctx: &mut CompileCtx, stmt: &TrackStatement) -> Result<(), String> {
     ctx.step()?;
     match stmt {
+        TrackStatement::SpokenOrSung { text, pitch, velocity, audible_duration, step_duration, span_start, span_end } => {
+            let mut instrument = ctx.current_instrument.config.clone();
+            if instrument.voice.is_none() {
+                return Err(format!("Quoted voice text at byte {span_start} needs a Voice instrument"));
+            }
+            let cue = VocalCue { text: text.clone(), pitched: pitch.is_some(), call: 0 };
+            cue.validate()?;
+            let written = pitch.as_ref().map(|expr| require_pitch(ctx, expr)).transpose()?;
+            let rendered = if let Some(note) = written {
+                midi_pitch(checked_pitch(note + ctx.pitch.offset())?)
+            } else { "A3".into() };
+            let gate = ctx.resolve_duration(audible_duration);
+            let step = ctx.resolve_step(step_duration);
+            valid_duration(gate)?;
+            valid_duration(step)?;
+            instrument.voice_cue = Some(cue);
+            ctx.emit(EventKind::Note {
+                pitch: rendered, velocity: velocity.unwrap_or(100.0), gate, instrument,
+                source_start: *span_start, source_end: *span_end, state: None,
+            })?;
+            if let Some(event) = ctx.events.last_mut() {
+                event.origin.step = Some(step);
+            }
+            ctx.cursor += step;
+            Ok(())
+        }
         TrackStatement::NoteEvent {
             pitch,
             velocity,
@@ -911,6 +996,9 @@ fn compile_track_statement(ctx: &mut CompileCtx, stmt: &TrackStatement) -> Resul
             span_start,
             span_end,
         } => {
+            if ctx.current_instrument.config.voice.is_some() {
+                return Err("A Voice note needs quoted text followed by ^pitch".into());
+            }
             let vel = velocity.unwrap_or(100.0);
             let audible = ctx.resolve_duration(audible_duration);
             let step = ctx.resolve_step(step_duration);
@@ -948,6 +1036,9 @@ fn compile_track_statement(ctx: &mut CompileCtx, stmt: &TrackStatement) -> Resul
             span_start,
             span_end,
         } => {
+            if ctx.current_instrument.config.voice.is_some() {
+                return Err("Use simultaneous quoted syllables to make a Voice chord".into());
+            }
             let chord_audible = audible_duration
                 .as_ref()
                 .map(|d| duration_to_beats(d, ctx.default_note_length));

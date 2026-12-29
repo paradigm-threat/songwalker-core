@@ -10,6 +10,7 @@ pub mod libraries;
 pub mod package;
 pub mod parser;
 pub mod preset;
+pub mod vocal;
 pub mod realtime;
 pub mod token;
 
@@ -160,6 +161,12 @@ pub fn inspect_song(source: &str) -> Result<JsValue, JsValue> {
 /// A reader with this feature uses the single explicit timing grammar.
 #[wasm_bindgen]
 pub fn supports_single_timing_model() -> bool {
+    true
+}
+
+/// Whether this engine understands quoted voice cues and score-v2 packages.
+#[wasm_bindgen]
+pub fn supports_vocal_instrument() -> bool {
     true
 }
 

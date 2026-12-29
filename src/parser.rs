@@ -338,6 +338,17 @@ impl Parser {
                 Ok(TrackStatement::Comment(text))
             }
             Token::LBracket => self.parse_chord(),
+            Token::StringLit(text) => {
+                let span_start = self.span().start;
+                self.advance();
+                let pitch = self.parse_transpose()?;
+                let (velocity, audible_duration) = self.parse_modifiers()?;
+                let step_duration = self.try_parse_duration()?;
+                let span_end = self.tokens[self.pos - 1].span.end;
+                Ok(TrackStatement::SpokenOrSung {
+                    text, pitch, velocity, audible_duration, step_duration, span_start, span_end,
+                })
+            }
             Token::Number(_) => {
                 // Standalone number = rest
                 let start_span = self.span().start;
