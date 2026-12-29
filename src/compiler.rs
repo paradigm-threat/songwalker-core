@@ -322,6 +322,8 @@ pub(crate) struct EditorOrigin {
 pub(crate) struct EditorInstrument {
     key: String,
     name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    config: Option<InstrumentConfig>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     hits: BTreeMap<String, DrumHit>,
 }
@@ -594,7 +596,7 @@ fn compile_internal(program: &Program, editor: bool) -> Result<EditorScore, Stri
     ctx.placements = editor.then(Vec::new);
     if editor {
         ctx.current_instrument.origin = Some(0);
-        ctx.instruments.push(EditorInstrument { key: "default".into(), name: "Default instrument".into(), hits: BTreeMap::new() });
+        ctx.instruments.push(EditorInstrument { key: "default".into(), name: "Default instrument".into(), config: None, hits: BTreeMap::new() });
     }
     let mut definitions = HashSet::new();
 
@@ -662,6 +664,11 @@ fn compile_statement(ctx: &mut CompileCtx, stmt: &Statement) -> Result<(), Strin
                 return Ok(());
             }
             let instrument = bind_instrument(ctx, value, || (format!("const:{name}"), Some(name.clone())))?;
+            if instrument.binding.as_deref() == Some(name.as_str()) {
+                if let Some(id) = instrument.origin {
+                    ctx.instruments[id as usize].config = Some(instrument.config.clone());
+                }
+            }
             // Emit a PresetRef event if this references an external preset.
             if let Some(ref preset_name) = instrument.config.preset_ref {
                 ctx.emit(EventKind::PresetRef {
@@ -843,7 +850,7 @@ fn bind_instrument(
         *ctx.instrument_ids.entry(key.clone()).or_insert_with(|| {
             let id = ctx.instruments.len();
             let name = name.or_else(|| config.preset_ref.clone()).unwrap_or_else(|| config.waveform.clone());
-            ctx.instruments.push(EditorInstrument { key, name, hits: BTreeMap::new() });
+            ctx.instruments.push(EditorInstrument { key, name, config: None, hits: BTreeMap::new() });
             id
         })
     });
@@ -1318,6 +1325,16 @@ pub fn cursor_context(source: &str, cursor_byte_offset: usize) -> Result<CursorC
 mod tests {
     use super::*;
     use crate::parse;
+
+    #[test]
+    fn editor_keeps_resolved_settings_for_unused_instruments() {
+        let program = parse("const amount = 62; const unused = Oscillator({type: 'triangle', cutoff: amount}); riff(); track riff() { C4 1 }").unwrap();
+        let editor = compile_for_editor(&program).unwrap();
+        let instrument = editor.instruments.iter().find(|row| row.key == "const:unused").unwrap();
+        let config = instrument.config.as_ref().unwrap();
+        assert_eq!(config.waveform, "triangle");
+        assert_eq!(config.cutoff, Some(62.0));
+    }
 
     #[test]
     fn test_compile_simple_track() {
