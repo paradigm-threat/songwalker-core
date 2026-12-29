@@ -6,6 +6,7 @@ pub mod cues;
 pub mod dsp;
 mod editor_move;
 pub mod error;
+pub mod instrument_editor;
 pub mod lexer;
 pub mod libraries;
 pub mod package;
