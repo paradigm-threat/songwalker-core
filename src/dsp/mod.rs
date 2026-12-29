@@ -4,6 +4,7 @@
 //! The same code powers both the WebAudio (via AudioWorklet + WASM) and
 //! the CLI renderer (offline WAV export).
 
+mod automation;
 pub mod chorus;
 pub mod composite;
 pub mod compressor;

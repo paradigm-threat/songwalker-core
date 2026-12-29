@@ -7,7 +7,6 @@ mod editor_move;
 pub mod error;
 pub mod lexer;
 pub mod libraries;
-pub mod migration;
 pub mod package;
 pub mod parser;
 pub mod preset;
@@ -53,10 +52,6 @@ pub fn core_version() -> String {
 
 /// Parse a `.sw` source string into a `Program` AST.
 pub fn parse(input: &str) -> Result<ast::Program, SongWalkerError> {
-    parse_dialect(input, false)
-}
-
-pub(crate) fn parse_dialect(input: &str, legacy_rests: bool) -> Result<ast::Program, SongWalkerError> {
     if input.len() > 256 * 1024 {
         return Err(SongWalkerError::Limit("Songwalker source exceeds 256 KiB"));
     }
@@ -78,7 +73,7 @@ pub(crate) fn parse_dialect(input: &str, legacy_rests: bool) -> Result<ast::Prog
             _ => {}
         }
     }
-    let mut parser = Parser::new(tokens).with_legacy_rests(legacy_rests);
+    let mut parser = Parser::new(tokens);
     Ok(parser.parse_program()?)
 }
 
@@ -115,7 +110,6 @@ impl SongDocument {
         #[derive(serde::Serialize)]
         struct Inspection<'a> {
             program: &'a ast::Program,
-            explicit_timing: bool,
             score: &'a compiler::EventList,
             cursor_beat: f64,
             origins: &'a [compiler::EditorOrigin],
@@ -127,7 +121,6 @@ impl SongDocument {
         }
         let inspection = Inspection {
             program: &self.program,
-            explicit_timing: self.program.explicit_timing(),
             score: &self.output.score,
             cursor_beat: self.output.cursor_beat,
             origins: &self.output.origins,
@@ -162,6 +155,12 @@ impl SongDocument {
 #[wasm_bindgen]
 pub fn inspect_song(source: &str) -> Result<JsValue, JsValue> {
     SongDocument::new(source)?.inspection()
+}
+
+/// A reader with this feature uses the single explicit timing grammar.
+#[wasm_bindgen]
+pub fn supports_single_timing_model() -> bool {
+    true
 }
 
 /// Read dependencies from a validated score package without running its source.
@@ -622,7 +621,7 @@ pub fn render_single_note(
             compiler::Event {
                 time: 0.0,
                 kind: compiler::EventKind::SetProperty {
-                    target: "track.beatsPerMinute".to_string(),
+                    target: "song.beatsPerMinute".to_string(),
                     value: format!("{bpm}"),
                 },
                 track_name: None,
@@ -631,7 +630,7 @@ pub fn render_single_note(
             compiler::Event {
                 time: 0.0,
                 kind: compiler::EventKind::SetProperty {
-                    target: "track.tuningPitch".to_string(),
+                    target: "song.tuningPitch".to_string(),
                     value: format!("{tuning_pitch}"),
                 },
                 track_name: None,
@@ -646,6 +645,7 @@ pub fn render_single_note(
                     instrument,
                     source_start: 0,
                     source_end: 0,
+                    state: None,
                 },
                 track_name: None,
             },
@@ -684,7 +684,7 @@ mod tests {
                 compiler::Event {
                     time: 0.0,
                     kind: compiler::EventKind::SetProperty {
-                        target: "track.beatsPerMinute".to_string(),
+                        target: "song.beatsPerMinute".to_string(),
                         value: "120".to_string(),
                     },
                     track_name: None,
@@ -698,6 +698,7 @@ mod tests {
                         instrument,
                         source_start: 0,
                         source_end: 0,
+                        state: None,
                     },
                     track_name: None,
                 },

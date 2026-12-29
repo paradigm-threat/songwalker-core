@@ -5,18 +5,11 @@ use crate::token::{Spanned, Token, token_to_string};
 pub struct Parser {
     tokens: Vec<Spanned>,
     pos: usize,
-    legacy_rests: bool,
-    explicit_timing: bool,
 }
 
 impl Parser {
     pub fn new(tokens: Vec<Spanned>) -> Self {
-        Parser { tokens, pos: 0, legacy_rests: false, explicit_timing: false }
-    }
-
-    pub(crate) fn with_legacy_rests(mut self, enabled: bool) -> Self {
-        self.legacy_rests = enabled;
-        self
+        Parser { tokens, pos: 0 }
     }
 
     // ── Helpers ──────────────────────────────────────────────
@@ -160,11 +153,6 @@ impl Parser {
                 break;
             }
             let statement = self.parse_statement()?;
-            if statements.iter().all(|statement| matches!(statement, Statement::Comment(_))) {
-                self.explicit_timing = matches!(&statement,
-                    Statement::Assignment { target, value: Expr::StringLit(value), .. }
-                        if target == "song.timing" && value == "explicit");
-            }
             statements.push(statement);
             self.skip_terminator();
         }
@@ -451,14 +439,6 @@ impl Parser {
         let start_span = self.span().start;
         let name = self.expect_ident()?;
 
-        if self.legacy_rests && name == "rest"
-            && !self.check(&Token::LParen) && !self.assignment_follows()
-        {
-            let duration = self.try_parse_duration()?.unwrap_or(DurationExpr::Dots(1));
-            let end_span = self.tokens[self.pos.saturating_sub(1)].span.end;
-            return Ok(TrackStatement::Rest { duration, span_start: start_span, span_end: end_span });
-        }
-
         // Check for assignment: `name.prop = value` or `name = value`
         // A dot before another note can be a step duration. Require an assignment
         // operator before interpreting the dotted name as a property.
@@ -506,13 +486,6 @@ impl Parser {
             })
         } else {
             // Note event: pitch was `name`, parse optional step duration
-            if !self.explicit_timing && crate::dsp::engine::note_to_midi(&name).is_none() {
-                return Err(ParseError::UnexpectedToken {
-                    expected: "a note pitch such as C4 or a track call".into(),
-                    span: crate::token::Span { start: start_span, end: start_span + name.len() },
-                    found: Token::Ident(name),
-                });
-            }
             let transpose = self.parse_transpose()?;
             let step = self.try_parse_duration()?;
             let end_span = self.tokens[self.pos.saturating_sub(1)].span.end;
@@ -562,8 +535,14 @@ impl Parser {
         let start_span = self.span().start;
         self.expect(&Token::Track)?;
         let target = self.parse_dotted_ident_rest("track".to_string())?;
-        self.expect(&Token::Eq)?;
-        let value = self.parse_expr()?;
+        let value = if target == "track.effects.push" && self.eat(&Token::LParen) {
+            let value = self.parse_expr()?;
+            self.expect(&Token::RParen)?;
+            value
+        } else {
+            self.expect(&Token::Eq)?;
+            self.parse_expr()?
+        };
         let end_span = self.tokens[self.pos.saturating_sub(1)].span.end;
         Ok(TrackStatement::Assignment { target, value, span_start: start_span, span_end: end_span })
     }
@@ -1038,10 +1017,10 @@ track t() {
 
     #[test]
     fn test_parse_assignment() {
-        let program = parse("track.beatsPerMinute = 160;").unwrap();
+        let program = parse("song.beatsPerMinute = 160;").unwrap();
         match &program.statements[0] {
             Statement::Assignment { target, value, .. } => {
-                assert_eq!(target, "track.beatsPerMinute");
+                assert_eq!(target, "song.beatsPerMinute");
                 match value {
                     Expr::Number(n) => assert_eq!(*n, 160.0),
                     other => panic!("Expected Number, got {other:?}"),
@@ -1226,7 +1205,7 @@ track t() {
     fn test_parse_full_program() {
         let input = r#"
 const lead = loadPreset("Guitar");
-track.beatsPerMinute = 160;
+song.beatsPerMinute = 160;
 
 riff(lead);
 drums*96@4() 8;

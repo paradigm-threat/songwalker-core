@@ -115,7 +115,7 @@ mod tests {
     use super::*;
     #[test]
     fn cue_boundaries_share_the_audio_clock() {
-        let package = SongPackage::compile("track.beatsPerMinute = 40; floor(); held(); track floor() { D3 2\n F3 2 } track held() { A3@3 4 }").unwrap();
+        let package = SongPackage::compile("song.beatsPerMinute = 40; floor(); held(); track floor() { D3 2\n F3 2 } track held() { A3@3 4 }").unwrap();
         let timeline = timeline(&package, "floor", Some("held")).unwrap();
         assert_eq!(timeline.beat_ms, Some(1500));
         assert_eq!(timeline.cues[1].starts_at_ms, 3000);

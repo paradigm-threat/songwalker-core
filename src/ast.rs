@@ -6,28 +6,6 @@ pub struct Program {
     pub statements: Vec<Statement>,
 }
 
-impl Program {
-    /// The explicit timing declaration must precede all executable statements.
-    pub fn explicit_timing(&self) -> bool {
-        matches!(
-            self.statements.iter().find(|statement| !matches!(statement, Statement::Comment(_))),
-            Some(Statement::Assignment { target, value: Expr::StringLit(value), .. })
-                if target == "song.timing" && value == "explicit"
-        )
-    }
-
-    pub(crate) fn validate_timing(&self) -> Result<(), String> {
-        let markers = self.statements.iter().filter(|statement| {
-            matches!(statement, Statement::Assignment { target, .. } if target == "song.timing")
-        }).count();
-        if markers == 0 || (markers == 1 && self.explicit_timing()) {
-            Ok(())
-        } else {
-            Err("Set song.timing to \"explicit\" once, before the song declarations.".into())
-        }
-    }
-}
-
 /// A top-level statement.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum Statement {

@@ -1,7 +1,7 @@
 use songwalker_core::{compiler::EventKind, dsp::engine::AudioEngine, package::SongPackage};
 
 fn notes(body: &str) -> Vec<(f64, String, f64, f64)> {
-    let source = format!("song.timing = \"explicit\"; {body}");
+    let source = format!("{body}");
     SongPackage::compile(&source)
         .unwrap()
         .score()
@@ -72,7 +72,7 @@ fn pitched_calls_keep_kit_aliases_and_reject_unknown_or_out_of_range_pitches() {
         "riff()^missing; track riff() { A4 }",
         "riff()^G9; track riff() { E5 }",
         "riff(); track riff() { A4^F10 }",
-        "riff(); track riff() { A4; track.root = C4 }",
+        "riff(); track riff() { A4; track.root = missing }",
     ] {
         assert!(SongPackage::compile(source).is_err(), "{source}");
     }
@@ -87,14 +87,11 @@ fn render(source: &str, rate: f64) -> (Vec<f32>, Vec<f32>) {
 #[test]
 fn track_delay_repeats_only_its_track_even_with_a_shared_instrument() {
     let source = r#"
-        song.timing = "explicit";
-        track.beatsPerMinute = 120
+                song.beatsPerMinute = 120
         const voice = Oscillator({type: "sine", attack: 0.001, release: 0.004})
         wet() 4; dry() 2
         track wet() {
-            track.delayMix = 1
-            track.delayBeats = 1
-            track.delayFeedback = 0.25
+            track.effects = [Delay({mix: 1, beats: 1, feedback: 0.25})];
             track.instrument = voice
             A4@0.04 1
         }
@@ -115,12 +112,10 @@ fn track_delay_repeats_only_its_track_even_with_a_shared_instrument() {
 #[test]
 fn track_room_and_delay_preserve_stereo_state_on_seek_and_loop() {
     let source = r#"
-        track.beatsPerMinute = 120
+        song.beatsPerMinute = 120
         phrase() 2; phrase()^C4 2
         track phrase() {
-            track.delayMix = 0.19
-            track.delayBeats = 0.5
-            track.roomMix = 0.2
+            track.effects = [Delay({mix: 0.19, beats: 0.5}), Reverb({mix: 0.2})];
             A4@0.25 1
         }
     "#;
@@ -141,5 +136,5 @@ fn track_room_and_delay_preserve_stereo_state_on_seek_and_loop() {
             assert_eq!((*l as f32, *r as f32), (*expected_l, *expected_r));
         }
     }
-    assert!(SongPackage::compile("phrase(); track phrase() { track.roomMix = 2; A4 }").is_err());
+    assert!(SongPackage::compile("phrase(); track phrase() { track.effects = [Reverb({mix: 2})]; A4 }").is_err());
 }

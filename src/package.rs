@@ -145,8 +145,8 @@ pub(crate) fn score_timing_with_defaults(
             continue;
         };
         let (slot, low, high) = match target.as_str() {
-            "track.beatsPerMinute" => (&mut bpm, 6.0, 600.0),
-            "track.tuningPitch" => (&mut tuning, 100.0, 1_000.0),
+            "song.beatsPerMinute" => (&mut bpm, 6.0, 600.0),
+            "song.tuningPitch" => (&mut tuning, 100.0, 1_000.0),
             "song.roomMix" => (&mut room_mix, 0.0, 1.0),
             "song.delayMix" => (&mut delay_mix, 0.0, 1.0),
             "song.delayBeats" => (&mut delay_beats, 0.03125, 4.0),
@@ -221,6 +221,18 @@ pub(crate) fn validate_instrument(instrument: &InstrumentConfig) -> Result<(), S
     Ok(())
 }
 
+pub(crate) fn song_value_bounds(property: &str) -> Option<(f64, f64)> {
+    match property {
+        "song.beatsPerMinute" => Some((6.0, 600.0)),
+        "song.tuningPitch" => Some((100.0, 1000.0)),
+        "song.gain" | "song.roomMix" | "song.delayMix" | "song.chorusMix" => Some((0.0, 1.0)),
+        "song.delayBeats" => Some((0.03125, 4.0)),
+        "song.delayFeedback" => Some((0.0, 0.85)),
+        "song.compressorThreshold" => Some((-60.0, 0.0)),
+        _ => None,
+    }
+}
+
 pub(crate) fn validate_score(score: &EventList) -> Result<(), String> {
     if score.events.len() > MAX_SCORE_EVENTS {
         return Err("Songwalker event count exceeds the finite score budget".into());
@@ -232,7 +244,10 @@ pub(crate) fn validate_score(score: &EventList) -> Result<(), String> {
     }
     let mut previous = 0.0;
     let mut last_release = 0.0f64;
-    let mut effect_tracks = HashSet::new();
+    let mut routes = HashSet::new();
+    let mut route_buffer_seconds = 0.0;
+    let mut song_bpm = timing.bpm;
+    let mut song_delay_beats = None;
     for event in &score.events {
         if !event.time.is_finite() || event.time < previous {
             return Err("Score events must be ordered by nonnegative beat position".into());
@@ -245,6 +260,7 @@ pub(crate) fn validate_score(score: &EventList) -> Result<(), String> {
                 velocity,
                 gate,
                 instrument,
+                state,
                 ..
             } => {
                 if !note_to_midi(pitch).is_some_and(|note| (0..=127).contains(&note)) {
@@ -254,40 +270,53 @@ pub(crate) fn validate_score(score: &EventList) -> Result<(), String> {
                     return Err("Invalid note velocity or gate".into());
                 }
                 validate_instrument(instrument)?;
+                if state.as_ref().is_some_and(|state| !(100.0..=1000.0).contains(&state.tuning_pitch)
+                    || !(6.0..=600.0).contains(&state.beats_per_minute) || !(0.0..=1.0).contains(&state.gain)
+                    || state.effect_route.is_some_and(|id| !routes.contains(&id)))
+                {
+                    return Err("Invalid isolated note state or effect route".into());
+                }
                 let release =
                     timing.seconds_at(event.time + gate) + instrument.release.unwrap_or(0.3);
                 last_release = last_release.max(release);
             }
-            EventKind::TrackEffects(effects) => {
-                let track = event.track_name.as_deref().filter(|name| !name.is_empty())
-                    .ok_or("Track effects require a track name")?;
-                if event.time != 0.0 || !effect_tracks.insert(track) {
-                    return Err(format!("Track '{track}' needs one set of effect settings at beat zero"));
-                }
-                if effect_tracks.len() > compiler::MAX_EFFECT_TRACKS {
-                    return Err(format!("At most {} tracks may have effects", compiler::MAX_EFFECT_TRACKS));
-                }
-                for (name, value, low, high) in [
-                    ("delayMix", effects.delay_mix, 0.0, 1.0),
-                    ("delayBeats", effects.delay_beats, 0.03125, 4.0),
-                    ("delayFeedback", effects.delay_feedback, 0.0, 0.85),
-                    ("roomMix", effects.room_mix, 0.0, 1.0),
-                ] {
-                    if value.is_some_and(|value| !(low..=high).contains(&value)) {
-                        return Err(format!("track.{name} must be in {low}..={high}"));
-                    }
-                }
-                if effects.delay_beats.is_some_and(|beats| timing.seconds_at(beats) > 2.0) {
-                    return Err(format!("Delay for track '{track}' must be at most two seconds at the selected tempo"));
-                }
-            }
             EventKind::TrackStart { track_name, .. } => {
                 return Err(format!("Unresolved track '{track_name}' in finite score"));
+            }
+            EventKind::EffectRoute { id, effects } => {
+                route_buffer_seconds += effects.iter().map(compiler::Effect::buffer_seconds).sum::<f64>();
+                if !routes.insert(*id) || routes.len() > compiler::MAX_EFFECT_ROUTES
+                    || route_buffer_seconds > compiler::MAX_ROUTE_BUFFER_SECONDS
+                    || effects.is_empty() || effects.len() > compiler::MAX_EFFECTS_PER_ROUTE
+                    || effects.iter().any(|effect| match *effect {
+                        compiler::Effect::Delay { seconds, feedback, mix } =>
+                            !(0.001..=2.0).contains(&seconds) || !(0.0..=0.85).contains(&feedback) || !(0.0..=1.0).contains(&mix),
+                        compiler::Effect::Reverb { room_size, damping, mix } =>
+                            [room_size, damping, mix].iter().any(|value| !(0.0..=1.0).contains(value)),
+                    })
+                {
+                    return Err("Invalid ordered effect route".into());
+                }
+            }
+            EventKind::SongWrite { property, value } => {
+                if !property.starts_with("song.") || !value.is_finite()
+                    || song_value_bounds(property).is_some_and(|(min, max)| !(min..=max).contains(value))
+                {
+                    return Err("Invalid scheduled song property".into());
+                }
+                match property.as_str() {
+                    "song.beatsPerMinute" => song_bpm = *value,
+                    "song.delayBeats" => song_delay_beats = Some(*value),
+                    _ => {}
+                }
+                if song_delay_beats.is_some_and(|beats| beats * 60.0 / song_bpm > 2.0) {
+                    return Err("Song delay must be at most two seconds at the selected tempo".into());
+                }
             }
             EventKind::SetProperty { target, .. }
                 if !matches!(
                     target.as_str(),
-                    "track.beatsPerMinute" | "track.tuningPitch" | "track.instrument" | "song.roomMix"
+                    "song.beatsPerMinute" | "song.tuningPitch" | "track.instrument" | "song.roomMix"
                         | "song.delayMix" | "song.delayBeats" | "song.delayFeedback" | "song.chorusMix" | "song.compressorThreshold"
                 ) =>
             {

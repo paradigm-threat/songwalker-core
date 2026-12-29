@@ -237,15 +237,19 @@ impl NoteMove {
             note.start == selected.start
                 && (note.origin.step != selected.origin.step || note.gate != selected.gate)
         });
-        let modern = program.explicit_timing();
+        // The base-beat grid does not describe waits inside a changing local
+        // tempo. Keep pitch moves available and leave those waits in Code.
+        let has_local_clock = crate::package::score_timing(&output.score).is_ok_and(|timing|
+            output.score.events.iter().any(|event| matches!(&event.kind,
+                EventKind::Note { state: Some(state), .. } if timing.bpm != state.beats_per_minute)));
         let same_onset = || notes().any(|note| note.start != selected.start &&
             note.time == selected.time && note.origin.placement == selected.origin.placement);
-        let explicit = if modern && shared_timing && selected.origin.chord_member.is_none() {
+        let explicit = if !has_local_clock && shared_timing && selected.origin.chord_member.is_none() {
             ExplicitMove::prepare(source, program, &selected, pitch_bytes)
         } else {
             None
         };
-        let timing = if shared_timing && (!modern || !same_onset()) { selected.timing(source)? } else { None };
+        let timing = if !has_local_clock && shared_timing && !same_onset() { selected.timing(source)? } else { None };
         let previous = if timing.is_some() {
             let candidate = notes()
                 .filter(|note| {

@@ -65,9 +65,9 @@ fn finite_loops_and_track_gates_run_consistently() {
         .collect();
     assert_eq!(notes, [(0.0, 10.0, 1.0)]);
     let song = compile("voice(); track voice() { for (let i = 0; i < 0; i++) { C4 } }");
-    assert!(song.score().events.is_empty());
+    assert!(song.score().events.iter().all(|event| !matches!(event.kind, EventKind::Note { .. })));
     let song = compile("voice(); track voice() { for (let i = 0; i < 3; i++) { C4 1 } }");
-    assert_eq!(song.score().events.len(), 3);
+    assert_eq!(song.score().events.iter().filter(|event| matches!(event.kind, EventKind::Note { .. })).count(), 3);
 }
 
 #[test]
@@ -80,13 +80,13 @@ fn source_and_package_reject_unusable_scores() {
         "voice(); track voice() { C44 }",
         "voice(); track voice() { for (let i = 0; i < 10001; i++) { C4 } }",
         "const pad = Oscillator({sustain: 1.01});",
-        "track.beatsPerMinute = 60; track.beatsPerMinute = 120;",
-        "voice() 1; track.tuningPitch = 432; track voice() { C4 }",
+        "song.beatsPerMinute = 5;",
+        "voice() 1; song.tuningPitch = 4320; track voice() { C4 }",
     ] {
         assert!(SongPackage::compile(source).is_err(), "accepted {source}");
     }
     let score = compile(
-        "track.tuningPitch = 432; track.beatsPerMinute = 40; voice(); track voice() { A4 }",
+        "song.tuningPitch = 432; song.beatsPerMinute = 40; voice(); track voice() { A4 }",
     );
     let clock = score_timing(score.score()).unwrap();
     assert_eq!((clock.tuning_hz, clock.seconds_at(2.0)), (432.0, 3.0));
@@ -103,7 +103,7 @@ fn source_and_package_reject_unusable_scores() {
 #[test]
 fn seek_restores_sustained_oscillators_and_stereo_reverb() {
     let source = compile(
-        "track.beatsPerMinute = 60; const p = Oscillator({type: 'sine', attack: 2, release: 8}); voice(p); track voice(i) { track.instrument = i; A3*8@20 32 }",
+        "song.beatsPerMinute = 60; const p = Oscillator({type: 'sine', attack: 2, release: 8}); voice(p); track voice(i) { track.instrument = i; A3*8@20 32 }",
     );
     let engine = AudioEngine::new(8_000.0);
     let room = ReverbConfig {

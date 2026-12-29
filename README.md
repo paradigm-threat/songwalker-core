@@ -13,9 +13,8 @@ The compiler and audio engine are written in Rust, compiled to WebAssembly for t
 ## Quick Example
 
 ```
-song.timing = "explicit";
 const synth = Oscillator({type: 'triangle'});
-track.beatsPerMinute = 140;
+song.beatsPerMinute = 140;
 
 melody();
 
@@ -39,7 +38,7 @@ track melody() {
 
 ## Simultaneous voices and kits
 
-In an explicit-timing song, adjacent notes play at the current position. Spaces and line breaks can separate them. Write a duration on its own to advance. The @ modifier controls audible length. A chord such as [C4 E4 G4]@1 sets a shared length, and individual members can override it. Existing unmarked songs retain their implicit advance.
+Adjacent notes play at the current position. Spaces and line breaks can separate them. Write a duration on its own to advance. The @ modifier controls audible length. A chord such as [C4 E4 G4]@1 sets a shared length, and individual members can override it.
 
 A playable track can be a reusable chord, lead, or drum pattern. Give kits stable voice IDs and keep the songwriter’s aliases in the source. For example, kit.noteNames = { k: { voiceId: "kick", note: "C2" } } maps k to the kit’s kick trigger. A legacy key map can use k: "C2". Use a pinned library revision for published projects. Importing a kit’s suggestions writes the mapping into the song.
 
@@ -50,8 +49,9 @@ written note is the reference for a chord. A track uses its `track.root`, which 
 to A4. The suffix leaves velocity, gate, and wait unchanged.
 
 ```songwalker
-song.timing = "explicit";
 const target = C4;
+const echo = Delay({beats: 3/4, feedback: 0.28, mix: 0.14});
+const room = Reverb({roomSize: 0.42, damping: 0.5, mix: 0.12});
 
 phrase(target) 2;
 phrase()^G4 2;
@@ -59,10 +59,7 @@ phrase()^G4 2;
 track phrase(pitch = track.root) {
     track.root = A4;
     track.transpose = pitch;
-    track.delayMix = 0.14;
-    track.delayBeats = 0.75;
-    track.delayFeedback = 0.28;
-    track.roomMix = 0.12;
+    track.effects = [echo, room];
     A4@0.5 1
     E5@0.5 1
 }
@@ -76,9 +73,36 @@ Declare `track.root` and `track.transpose` before the first note or nested call.
 Pitch changes are local to each invocation and inherited by its children. A
 call-site suffix takes precedence over that invocation's transpose assignment.
 
-Track effects apply to the notes emitted by that track definition. Its repeated
-calls share one delay and reverb state and can ring across call boundaries.
-Use `song.endMode = "tail"` for an ending that includes the effects.
+Each call uses its own active effects. Every note keeps the ordered chain it
+had at note-on. Use `song.endMode = "tail"` to let effects decay after the last note.
+
+## Isolated track state
+
+Each call inherits its own instrument, note length, pitch scope, tempo, tuning, gain, and ordered effects.
+`song.beatsPerMinute` and `song.tuningPitch` set the song defaults. A track can override them.
+The wait after a call uses the caller's tempo. The child uses its own tempo for its waits.
+
+```songwalker
+song.beatsPerMinute = 120;
+const echo = Delay({beats: 1/4, feedback: 0.25, mix: 0.2});
+const pad = Oscillator({type: "sine"});
+phrase() 2;
+
+track phrase() {
+    track.instrument = pad;
+    track.beatsPerMinute = 60;
+    A4@3
+    1
+    track.effects.push(echo);
+    E5@2
+    1
+    track.effects = [];
+    C5@1
+}
+```
+
+Each note keeps its instrument and route through release. Here the held A4 stays dry and E5 retains its echo after the array is cleared.
+An explicit `song.*` assignment in a track takes effect at that track's current position. Song and track properties can hold numeric values and pitch targets. At the same position, calls run in launch order, with statements in source order within each call.
 
 ## Features
 
@@ -193,7 +217,7 @@ makes the sound explicit in Code and gives Tracker a named instrument column.
 ```
 const lead = Oscillator({type: 'sawtooth', attack: 0.01, release: 0.4});
 const bass = Oscillator({type: 'square', sustain: 0.8});
-track.beatsPerMinute = 140;
+song.beatsPerMinute = 140;
 
 melody();
 bassline();
