@@ -90,6 +90,10 @@ pub struct InstrumentConfig {
     pub voice_id: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub voice_cue: Option<VocalCue>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chip: Option<crate::chip::ChipSettings>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chip_id: Option<usize>,
 }
 
 impl Default for InstrumentConfig {
@@ -114,6 +118,8 @@ impl Default for InstrumentConfig {
             voice: None,
             voice_id: None,
             voice_cue: None,
+            chip: None,
+            chip_id: None,
         }
     }
 }
@@ -731,7 +737,7 @@ fn bind_instrument(
     }
     let mut config = evaluate_instrument_expr(ctx, expr)?;
     let (mut key, binding) = identification();
-    let origin = (ctx.placements.is_some() || config.voice.is_some()).then(|| {
+    let origin = (ctx.placements.is_some() || config.voice.is_some() || config.chip.is_some()).then(|| {
         let name = binding.clone();
         if name.is_none() {
             let scope = ctx.current_track_name.as_deref().unwrap_or("$song");
@@ -750,6 +756,7 @@ fn bind_instrument(
         })
     });
     if config.voice.is_some() { config.voice_id = origin; }
+    if config.chip.is_some() { config.chip_id = origin; }
     Ok(ResolvedInstrument { config, origin, binding })
 }
 
@@ -794,6 +801,85 @@ fn voice_settings(ctx: &CompileCtx, argument: Option<&Expr>) -> Result<VocalSett
     Ok(voice)
 }
 
+fn chip_settings(ctx: &CompileCtx, argument: &Expr) -> Result<crate::chip::ChipSettings, String> {
+    let Expr::ObjectLit(fields) = argument else { return Err("Chip expects a configuration object".into()) };
+    let mut settings = crate::chip::ChipSettings {
+        file: String::new(),
+        mode: "song".into(),
+        track: 1,
+        mute: Vec::new(),
+        sample: None,
+        overlap: "polyphonic".into(),
+        release: "natural".into(),
+        enhance: crate::chip::ChipEnhance::default(),
+    };
+    let mut names = HashSet::new();
+    for (field, value) in fields {
+        if !names.insert(field) { return Err(format!("Duplicate Chip property '{field}'")); }
+        match field.as_str() {
+            "file" => {
+                let Expr::StringLit(file) = value else { return Err("Chip file must be a quoted path".into()) };
+                settings.file = file.clone();
+            }
+            "mode" | "sample" | "overlap" | "release" => {
+                let Expr::StringLit(text) = value else { return Err(format!("Chip '{field}' must be quoted")) };
+                match field.as_str() {
+                    "mode" => settings.mode = text.clone(),
+                    "sample" => settings.sample = Some(text.clone()),
+                    "overlap" => settings.overlap = text.clone(),
+                    _ => settings.release = text.clone(),
+                }
+            }
+            "track" => {
+                let number = numeric_value(ctx, value).ok_or("Chip track needs a number")?;
+                if number.fract() != 0.0 { return Err("Chip track must be a whole number".into()); }
+                settings.track = number as u32;
+            }
+            "mute" => {
+                let Expr::Array(items) = value else { return Err("Chip mute must be a list of voice names".into()) };
+                for item in items {
+                    let Expr::StringLit(name) = item else { return Err("Chip mute names must be quoted".into()) };
+                    settings.mute.push(name.clone());
+                }
+            }
+            "snesFilter" | "echo" | "dcBlock" | "declick" | "normalize" => {
+                let on = match value {
+                    Expr::Identifier(flag) if flag == "true" => true,
+                    Expr::Identifier(flag) if flag == "false" => false,
+                    Expr::Number(flag) if *flag == 0.0 || *flag == 1.0 => *flag == 1.0,
+                    _ => return Err(format!("Chip '{field}' must be true or false")),
+                };
+                match field.as_str() {
+                    "snesFilter" => settings.enhance.snes_filter = on,
+                    "echo" => settings.enhance.echo = on,
+                    "dcBlock" => settings.enhance.dc_block = on,
+                    "declick" => settings.enhance.declick = on,
+                    _ => settings.enhance.normalize = on,
+                }
+            }
+            "stereoSeparation" | "stereoize" | "highpass" | "lowpass" | "noiseReduction" => {
+                let number = numeric_value(ctx, value).ok_or_else(|| format!("Chip '{field}' needs a number"))?;
+                match field.as_str() {
+                    "stereoSeparation" => settings.enhance.stereo_separation = number,
+                    "stereoize" => settings.enhance.stereoize = number,
+                    "highpass" => settings.enhance.highpass = number,
+                    "lowpass" => settings.enhance.lowpass = number,
+                    _ => settings.enhance.noise_reduction = number,
+                }
+            }
+            "pan" => {
+                let Expr::Array(items) = value else { return Err("Chip pan must be a list of numbers".into()) };
+                for item in items {
+                    settings.enhance.pan.push(numeric_value(ctx, item).ok_or("Chip pan values must be numbers")?);
+                }
+            }
+            _ => return Err(format!("Unknown Chip property '{field}'")),
+        }
+    }
+    settings.validate()?;
+    Ok(settings)
+}
+
 fn evaluate_instrument_expr(ctx: &CompileCtx, expr: &Expr) -> Result<InstrumentConfig, String> {
     match expr {
         Expr::FunctionCall { function, args } if function == "Oscillator" && args.len() <= 1 => {
@@ -802,6 +888,13 @@ fn evaluate_instrument_expr(ctx: &CompileCtx, expr: &Expr) -> Result<InstrumentC
         Expr::FunctionCall { function, args } if function == "Voice" && args.len() <= 1 => {
             Ok(InstrumentConfig {
                 voice: Some(voice_settings(ctx, args.first())?),
+                ..Default::default()
+            })
+        }
+        Expr::FunctionCall { function, args } if function == "Chip" && args.len() == 1 => {
+            Ok(InstrumentConfig {
+                chip: Some(chip_settings(ctx, &args[0])?),
+                waveform: "chip".into(),
                 ..Default::default()
             })
         }

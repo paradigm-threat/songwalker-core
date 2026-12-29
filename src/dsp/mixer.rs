@@ -5,6 +5,7 @@
 pub struct Mixer {
     pub master_gain: f64,
     buffer: Vec<f64>,
+    right: Vec<f64>,
 }
 
 impl Mixer {
@@ -12,6 +13,7 @@ impl Mixer {
         Mixer {
             master_gain: 0.8,
             buffer: Vec::new(),
+            right: Vec::new(),
         }
     }
 
@@ -19,12 +21,19 @@ impl Mixer {
     pub fn clear(&mut self, num_samples: usize) {
         self.buffer.clear();
         self.buffer.resize(num_samples, 0.0);
+        self.right.clear();
+        self.right.resize(num_samples, 0.0);
     }
 
     /// Add a sample at the given index.
     pub fn add(&mut self, index: usize, sample: f64) {
+        self.add_stereo(index, sample, sample);
+    }
+
+    pub(crate) fn add_stereo(&mut self, index: usize, left: f64, right: f64) {
         if index < self.buffer.len() {
-            self.buffer[index] += sample;
+            self.buffer[index] += left;
+            self.right[index] += right;
         }
     }
 
@@ -45,6 +54,17 @@ impl Mixer {
 
     pub(crate) fn sum_at(&self, index: usize) -> f64 {
         self.buffer[index]
+    }
+
+    pub(crate) fn sum_right_at(&self, index: usize) -> f64 {
+        self.right[index]
+    }
+
+    pub(crate) fn write_stereo(&self, left: &mut [f64], right: &mut [f64]) {
+        for index in 0..left.len().min(self.buffer.len()) {
+            left[index] = soft_clip(self.buffer[index] * self.master_gain);
+            right[index] = soft_clip(self.right[index] * self.master_gain);
+        }
     }
 
     pub(crate) fn master_sample(&self, sum: f64) -> f64 {

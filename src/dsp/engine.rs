@@ -28,12 +28,96 @@ pub enum RegisteredPreset {
     Composite(CompositeInstrument),
 }
 
+#[derive(Clone)]
+struct ChipVoice {
+    buffer: Arc<crate::chip::ChipBuffer>,
+    cursor: f64,
+    step: f64,
+    velocity: f64,
+    gate: bool,
+    released: bool,
+    release_sample: usize,
+    chip_id: Option<usize>,
+    fade: f64,
+}
+
+impl ChipVoice {
+    fn start(
+        buffer: Arc<crate::chip::ChipBuffer>,
+        frequency: f64,
+        velocity: f64,
+        gate: bool,
+        release_sample: usize,
+        chip_id: Option<usize>,
+    ) -> Self {
+        let step = if buffer.pitched {
+            (frequency / buffer.root_hz.max(1.0)).clamp(0.03125, 32.0)
+        } else {
+            1.0
+        };
+        Self {
+            buffer,
+            cursor: 0.0,
+            step,
+            velocity: velocity.clamp(0.0, 1.0),
+            gate,
+            released: false,
+            release_sample,
+            chip_id,
+            fade: 1.0,
+        }
+    }
+
+    fn next_sample(&mut self) -> (f64, f64) {
+        let frames = self.buffer.left.len();
+        if frames == 0 || self.fade <= 0.0 {
+            return (0.0, 0.0);
+        }
+        if self.cursor >= frames as f64 {
+            if let Some(start) = self.buffer.loop_start.filter(|start| *start < frames) {
+                let span = (frames - start).max(1) as f64;
+                self.cursor = start as f64 + (self.cursor - start as f64) % span;
+            } else {
+                return (0.0, 0.0);
+            }
+        }
+        let index = self.cursor.floor() as usize;
+        let frac = self.cursor - index as f64;
+        let next = (index + 1).min(frames - 1);
+        let left = f64::from(self.buffer.left[index]) * (1.0 - frac) + f64::from(self.buffer.left[next]) * frac;
+        let right = f64::from(self.buffer.right[index]) * (1.0 - frac) + f64::from(self.buffer.right[next]) * frac;
+        self.cursor += self.step;
+        if self.released {
+            self.fade -= 0.002;
+        }
+        let gain = self.velocity * self.fade.max(0.0);
+        (left * gain, right * gain)
+    }
+
+    fn note_off(&mut self) {
+        if self.gate {
+            self.released = true;
+        }
+    }
+
+    fn stop(&mut self) {
+        self.fade = 0.0;
+        self.released = true;
+    }
+
+    fn finished(&self) -> bool {
+        self.fade <= 0.0
+            || (self.cursor >= self.buffer.left.len() as f64 && self.buffer.loop_start.is_none())
+    }
+}
+
 /// A unified voice that can be an oscillator, sampler, or composite.
 #[derive(Clone)]
 enum ActiveVoice {
     Oscillator(Voice),
     Sampler(SamplerVoice),
     Vocal(Box<VocalVoice>),
+    Chip(ChipVoice),
     /// Composite voice: multiple sub-voices that play together.
     /// The usize is the release_sample for the composite group.
     Composite(Vec<CompositeVoice>, usize),
@@ -45,6 +129,7 @@ impl ActiveVoice {
             ActiveVoice::Oscillator(v) => v.next_sample(),
             ActiveVoice::Sampler(v) => v.next_sample(),
             ActiveVoice::Vocal(v) => v.next(),
+            ActiveVoice::Chip(v) => v.next_sample().0,
             ActiveVoice::Composite(voices, _) => {
                 let mut sum = 0.0;
                 for v in voices.iter_mut() {
@@ -65,6 +150,7 @@ impl ActiveVoice {
             ActiveVoice::Oscillator(v) => v.note_off(),
             ActiveVoice::Sampler(v) => v.note_off(),
             ActiveVoice::Vocal(_) => {},
+            ActiveVoice::Chip(v) => v.note_off(),
             ActiveVoice::Composite(voices, _) => {
                 for v in voices.iter_mut() {
                     v.note_off();
@@ -78,6 +164,7 @@ impl ActiveVoice {
             ActiveVoice::Oscillator(v) => v.is_finished(),
             ActiveVoice::Sampler(v) => v.is_finished(),
             ActiveVoice::Vocal(v) => v.finished(),
+            ActiveVoice::Chip(v) => v.finished(),
             ActiveVoice::Composite(voices, _) => voices.iter().all(|v| v.is_finished()),
         }
     }
@@ -87,6 +174,7 @@ impl ActiveVoice {
             ActiveVoice::Oscillator(v) => v.release_sample,
             ActiveVoice::Sampler(v) => v.release_sample,
             ActiveVoice::Vocal(_) => usize::MAX,
+            ActiveVoice::Chip(v) => v.release_sample,
             ActiveVoice::Composite(_, rs) => *rs,
         }
     }
@@ -296,12 +384,32 @@ struct RoutedVoice {
 }
 
 impl RoutedVoice {
+    fn chip_id(&self) -> Option<usize> {
+        match &self.voice {
+            ActiveVoice::Chip(voice) => voice.chip_id,
+            _ => None,
+        }
+    }
+
     fn next_sample(&mut self) -> f64 {
+        self.next_frame().0
+    }
+
+    fn next_frame(&mut self) -> (f64, f64) {
         if self.ramp_frames > 0 {
             self.gain += (self.target - self.gain) / self.ramp_frames as f64;
             self.ramp_frames -= 1;
         }
-        self.voice.next_sample() * self.gain
+        match &mut self.voice {
+            ActiveVoice::Chip(voice) => {
+                let (left, right) = voice.next_sample();
+                (left * self.gain, right * self.gain)
+            }
+            _ => {
+                let sample = self.voice.next_sample() * self.gain;
+                (sample, sample)
+            }
+        }
     }
 }
 
@@ -579,6 +687,17 @@ impl RenderCursor {
                     break;
                 }
                 let gain = self.monitor_mix.gain(note.route) * note.gain;
+                if note.instrument.chip.as_ref().is_some_and(|settings| settings.overlap == "retrigger") {
+                    if let Some(id) = note.instrument.chip_id {
+                        for voice in &mut self.voices {
+                            if voice.chip_id() == Some(id) {
+                                if let ActiveVoice::Chip(chip) = &mut voice.voice {
+                                    chip.stop();
+                                }
+                            }
+                        }
+                    }
+                }
                 let voice = if let Some(plan) = &note.vocal {
                     let mut plan = plan.clone();
                     let previous = plan.previous.and_then(|id| self.voices.iter().position(|voice| {
@@ -646,25 +765,34 @@ impl RenderCursor {
             for voice in &mut self.voices {
                 if let Some(bus) = voice.route.effects {
                     for input in &mut self.track_inputs[bus][..count] {
-                        *input += voice.next_sample();
+                        let (left, right) = voice.next_frame();
+                        *input += 0.5 * (left + right);
                     }
                 } else {
                     for index in 0..count {
-                        self.mixer.add(index, voice.next_sample());
+                        let (left, right) = voice.next_frame();
+                        self.mixer.add_stereo(index, left, right);
                     }
                 }
             }
             let range = self.position - start..end - start;
             if self.track_effects.is_empty() {
-                self.mixer.write_output(&mut output[range.clone()]);
+                if let Some(right) = right.as_deref_mut() {
+                    self.mixer.write_stereo(&mut output[range.clone()], &mut right[range.clone()]);
+                } else {
+                    for (destination, index) in output[range.clone()].iter_mut().zip(0..range.len()) {
+                        *destination = self.mixer.master_sample(0.5 * (self.mixer.sum_at(index) + self.mixer.sum_right_at(index)));
+                    }
+                }
                 if self.effects.is_some() || self.automation.is_some() {
                     for index in range {
-                        let mono = output[index];
+                        let left_in = output[index];
+                        let right_in = right.as_ref().map_or(left_in, |channel| channel[index]);
                         let (left, right_sample) = if let Some(effects) = &mut self.effects {
-                            let (left, right) = effects.process(mono as f32, mono as f32);
+                            let (left, right) = effects.process(left_in as f32, right_in as f32);
                             (f64::from(left), f64::from(right))
                         } else {
-                            (mono, mono)
+                            (left_in, right_in)
                         };
                         let (left, right_sample) = self.automation.as_mut().map_or((left, right_sample),
                             |state| state.process((left, right_sample)));
@@ -673,14 +801,11 @@ impl RenderCursor {
                             right[index] = right_sample;
                         }
                     }
-                } else if let Some(right) = right.as_deref_mut() {
-                    right[range.clone()].copy_from_slice(&output[range]);
                 }
             } else {
                 for (index, destination) in range.enumerate() {
-                    let dry = self.mixer.sum_at(index);
-                    let mut left_sum = dry;
-                    let mut right_sum = dry;
+                    let mut left_sum = self.mixer.sum_at(index);
+                    let mut right_sum = self.mixer.sum_right_at(index);
                     for (effects, input) in self.track_effects.iter_mut().zip(&self.track_inputs) {
                         let sample = input[index] as f32;
                         let (wet_left, wet_right) = effects.process(sample, sample);
@@ -910,6 +1035,7 @@ pub struct AudioEngine {
     max_voices: usize,
     /// Registered presets, keyed by preset name (e.g. "FluidR3_GM/Acoustic Grand Piano").
     preset_registry: HashMap<String, Arc<RegisteredPreset>>,
+    chip_registry: HashMap<String, Arc<crate::chip::ChipBuffer>>,
 }
 
 impl AudioEngine {
@@ -920,7 +1046,22 @@ impl AudioEngine {
             tuning_pitch: 440.0,
             max_voices: 64,
             preset_registry: HashMap::new(),
+            chip_registry: HashMap::new(),
         }
+    }
+
+    pub fn prepare_chips(&mut self, score: &EventList) -> Result<(), String> {
+        for event in &score.events {
+            let EventKind::Note { instrument, .. } = &event.kind else { continue };
+            let Some(settings) = &instrument.chip else { continue };
+            let buffer = crate::chip::prepare_settings(settings, self.sample_rate as u32)?;
+            self.chip_registry.insert(buffer.key.clone(), Arc::new(buffer));
+        }
+        Ok(())
+    }
+
+    pub fn register_chip(&mut self, buffer: crate::chip::ChipBuffer) {
+        self.chip_registry.insert(buffer.key.clone(), Arc::new(buffer));
     }
 
     /// Register a loaded sampler preset for use during rendering.
@@ -1124,6 +1265,15 @@ impl AudioEngine {
     }
 
     fn release_seconds(&self, instrument: &crate::compiler::InstrumentConfig) -> f64 {
+        if let Some(settings) = &instrument.chip {
+            if settings.release == "gate" {
+                return 0.02;
+            }
+            if let Some(buffer) = self.chip_buffer(settings) {
+                return buffer.left.len() as f64 / self.sample_rate;
+            }
+            return 600.0;
+        }
         match instrument.preset_ref.as_ref().and_then(|name| self.preset_registry.get(name)).map(AsRef::as_ref) {
             Some(RegisteredPreset::Sampler(sampler)) => sampler.envelope.as_ref().map_or(0.1, |env| env.release),
             Some(RegisteredPreset::Composite(composite)) => composite.release_seconds(),
@@ -1131,7 +1281,27 @@ impl AudioEngine {
         }
     }
 
+    fn chip_buffer(&self, settings: &crate::chip::ChipSettings) -> Option<Arc<crate::chip::ChipBuffer>> {
+        let bytes = crate::chip::file_bytes(&settings.file)?;
+        let digest = {
+            use sha2::{Digest, Sha256};
+            format!("{:x}", Sha256::digest(&bytes))
+        };
+        self.chip_registry.get(&settings.cache_key(&digest, self.sample_rate as u32)).cloned()
+    }
+
     fn start_voice(&self, note: &ScheduledNote) -> Option<ActiveVoice> {
+        if let Some(settings) = &note.instrument.chip {
+            let buffer = self.chip_buffer(settings)?;
+            return Some(ActiveVoice::Chip(ChipVoice::start(
+                buffer,
+                note.frequency,
+                note.velocity,
+                settings.release == "gate",
+                note.release_sample,
+                note.instrument.chip_id,
+            )));
+        }
         if let Some(preset) = note
             .instrument
             .preset_ref

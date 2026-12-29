@@ -13,7 +13,7 @@ const FORMAT_WITH_VOICE: &str = "songwalker/score-v2";
 
 fn format_for(score: &EventList) -> &'static str {
     if score.events.iter().any(|event| matches!(&event.kind,
-        EventKind::Note { instrument, .. } if instrument.voice_cue.is_some())) {
+        EventKind::Note { instrument, .. } if instrument.voice_cue.is_some() || instrument.chip.is_some())) {
         FORMAT_WITH_VOICE
     } else {
         FORMAT
@@ -199,6 +199,15 @@ pub(crate) fn validate_instrument(instrument: &InstrumentConfig) -> Result<(), S
         }
     } else if instrument.voice_cue.is_some() || instrument.voice_id.is_some() {
         return Err("Voice cue needs a Voice instrument".into());
+    }
+    if let Some(settings) = &instrument.chip {
+        settings.validate()?;
+        if instrument.preset_ref.is_some() || instrument.voice.is_some() {
+            return Err("Chip cannot use a sampler preset or Voice".into());
+        }
+        return Ok(());
+    } else if instrument.chip_id.is_some() {
+        return Err("Chip identity needs a Chip instrument".into());
     }
     if !matches!(
         instrument.waveform.as_str(),
