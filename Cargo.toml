@@ -34,3 +34,6 @@ minimp3 = { version = "0.5", optional = true }
 default = []
 # Enable networking & catalog management capabilities
 catalog = ["dep:reqwest", "dep:tokio", "dep:base64", "dep:directories", "dep:hound", "dep:minimp3"]
+
+[target.'cfg(not(target_arch = "wasm32"))'.build-dependencies]
+cc = "1"

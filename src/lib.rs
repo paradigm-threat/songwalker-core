@@ -1,5 +1,6 @@
 pub mod archive;
 pub mod ast;
+pub mod chip;
 pub mod compiler;
 pub mod cues;
 pub mod dsp;
@@ -168,6 +169,67 @@ pub fn supports_single_timing_model() -> bool {
 #[wasm_bindgen]
 pub fn supports_vocal_instrument() -> bool {
     true
+}
+
+/// Whether this engine can prepare Chip instruments from cached SPC or NSF renders.
+#[wasm_bindgen]
+pub fn supports_chip_instrument() -> bool {
+    true
+}
+
+/// Hold chip-file bytes so the next stream can read a prepared render.
+#[wasm_bindgen]
+pub fn chip_provide_file(name: &str, bytes: &[u8]) {
+    chip::provide_file(name, bytes.to_vec());
+}
+
+/// Register a browser-rendered stereo chip buffer under its cache key.
+#[wasm_bindgen]
+pub fn chip_register_pcm(
+    key: &str,
+    left: &[f32],
+    right: &[f32],
+    root_hz: f64,
+    pitched: bool,
+    loop_start: i32,
+) -> Result<(), JsValue> {
+    if left.is_empty() || left.len() != right.len() || left.len() > 600 * 96_000 {
+        return Err(JsValue::from_str("Chip PCM must be matching stereo frames within the prepare limit"));
+    }
+    chip::register_buffer(chip::ChipBuffer {
+        key: key.to_string(),
+        left: left.to_vec().into(),
+        right: right.to_vec().into(),
+        root_hz,
+        pitched,
+        loop_start: (loop_start >= 0).then_some(loop_start as usize),
+    });
+    Ok(())
+}
+
+/// Cache key for one chip render after the file digest is known.
+#[wasm_bindgen]
+pub fn chip_cache_key(settings_json: &str, digest: &str, sample_rate: u32) -> Result<String, JsValue> {
+    let settings: chip::ChipSettings = serde_json::from_str(settings_json)
+        .map_err(|error| JsValue::from_str(&error.to_string()))?;
+    settings.validate().map_err(|error| JsValue::from_str(&error))?;
+    Ok(settings.cache_key(digest, sample_rate))
+}
+
+/// Prepare a chip render that the core can build without the browser GME module.
+#[wasm_bindgen]
+pub fn chip_prepare(settings_json: &str, sample_rate: u32) -> Result<String, JsValue> {
+    let settings: chip::ChipSettings = serde_json::from_str(settings_json)
+        .map_err(|error| JsValue::from_str(&error.to_string()))?;
+    let buffer = chip::prepare_settings(&settings, sample_rate).map_err(|error| JsValue::from_str(&error))?;
+    Ok(buffer.key)
+}
+
+/// Voice and sample names from an SPC or NSF snapshot.
+#[wasm_bindgen]
+pub fn chip_inspect(bytes: &[u8]) -> Result<JsValue, JsValue> {
+    let inspection = chip::inspect_prepared(bytes).map_err(|error| JsValue::from_str(&error))?;
+    serde_wasm_bindgen::to_value(&inspection).map_err(|error| JsValue::from_str(&error.to_string()))
 }
 
 /// Read dependencies from a validated score package without running its source.
@@ -553,7 +615,8 @@ impl SongStream {
         presets_json: &str,
         origins: &[compiler::EditorOrigin],
     ) -> Result<Self, JsValue> {
-        let engine = registered_engine(sample_rate, presets_json, required_presets)?;
+        let mut engine = registered_engine(sample_rate, presets_json, required_presets)?;
+        engine.prepare_chips(score).map_err(|error| JsValue::from_str(&error))?;
         let timing = package::score_timing(score).map_err(|err| JsValue::from_str(&err))?;
         let cursor = engine.render_routed_cursor(score, None, origins);
         let frames = cursor.remaining();
@@ -568,7 +631,8 @@ pub fn render_song_samples_with_presets(
     presets_json: &str,
 ) -> Result<Vec<f32>, JsValue> {
     let package = package::SongPackage::compile(source).map_err(|err| JsValue::from_str(&err))?;
-    let engine = registered_engine(sample_rate, presets_json, package.required_presets())?;
+    let mut engine = registered_engine(sample_rate, presets_json, package.required_presets())?;
+    engine.prepare_chips(package.score()).map_err(|error| JsValue::from_str(&error))?;
     let mut cursor = engine.render_cursor(package.score());
     browser_export_frames(&cursor)?;
     let mut samples = vec![0.0; cursor.remaining()];
@@ -583,7 +647,8 @@ pub fn render_song_wav_with_presets(
     presets_json: &str,
 ) -> Result<Vec<u8>, JsValue> {
     let package = package::SongPackage::compile(source).map_err(|err| JsValue::from_str(&err))?;
-    let engine = registered_engine(sample_rate, presets_json, package.required_presets())?;
+    let mut engine = registered_engine(sample_rate, presets_json, package.required_presets())?;
+    engine.prepare_chips(package.score()).map_err(|error| JsValue::from_str(&error))?;
     browser_export_frames(&engine.render_cursor(package.score()))?;
     let pcm = engine.render_pcm_i16(package.score());
     Ok(dsp::renderer::encode_wav_public(&pcm, sample_rate, 2))
@@ -673,7 +738,8 @@ pub fn render_single_note(
     };
 
     package::validate_score(&event_list).map_err(|err| JsValue::from_str(&err))?;
-    let engine = registered_engine(sample_rate, presets_json, &[])?;
+    let mut engine = registered_engine(sample_rate, presets_json, &[])?;
+    engine.prepare_chips(&event_list).map_err(|error| JsValue::from_str(&error))?;
 
     let samples_f64 = engine.render(&event_list);
 
