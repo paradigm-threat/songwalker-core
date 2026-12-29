@@ -9,6 +9,16 @@ use crate::{
 };
 
 pub const FORMAT: &str = "songwalker/score-v1";
+const FORMAT_WITH_VOICE: &str = "songwalker/score-v2";
+
+fn format_for(score: &EventList) -> &'static str {
+    if score.events.iter().any(|event| matches!(&event.kind,
+        EventKind::Note { instrument, .. } if instrument.voice_cue.is_some())) {
+        FORMAT_WITH_VOICE
+    } else {
+        FORMAT
+    }
+}
 const MAX_PACKAGE_BYTES: usize = 8 * 1024 * 1024;
 const MAX_DURATION_SECONDS: f64 = 60.0 * 60.0;
 
@@ -38,7 +48,7 @@ impl SongPackage {
         kit_bindings: Vec<crate::compiler::KitBinding>,
     ) -> Result<Self, String> {
         let package = Self {
-            format: FORMAT.into(),
+            format: format_for(&score).into(),
             presets: preset_names(&score),
             libraries,
             kit_bindings,
@@ -91,7 +101,7 @@ impl SongPackage {
     }
 
     fn validate(&self) -> Result<(), String> {
-        if self.format != FORMAT {
+        if self.format != format_for(&self.score) {
             return Err(format!(
                 "Unsupported Songwalker package format: {}",
                 self.format
@@ -180,6 +190,16 @@ pub(crate) fn score_timing_with_defaults(
 pub(crate) const MAX_ADDITIVE_PARTIALS: usize = 16;
 
 pub(crate) fn validate_instrument(instrument: &InstrumentConfig) -> Result<(), String> {
+    if let Some(settings) = instrument.voice {
+        settings.validate()?;
+        if instrument.preset_ref.is_some() { return Err("Voice cannot use a sampler preset".into()); }
+        if let Some(cue) = &instrument.voice_cue {
+            cue.validate()?;
+            if instrument.voice_id.is_none() { return Err("Voice cue has no instrument identity".into()); }
+        }
+    } else if instrument.voice_cue.is_some() || instrument.voice_id.is_some() {
+        return Err("Voice cue needs a Voice instrument".into());
+    }
     if !matches!(
         instrument.waveform.as_str(),
         "sine" | "triangle" | "square" | "saw" | "sawtooth" | "additive"
@@ -244,6 +264,7 @@ pub(crate) fn validate_score(score: &EventList) -> Result<(), String> {
     }
     let mut previous = 0.0;
     let mut last_release = 0.0f64;
+    let mut vocal_text = 0;
     let mut routes = HashSet::new();
     let mut route_buffer_seconds = 0.0;
     let mut song_bpm = timing.bpm;
@@ -276,8 +297,19 @@ pub(crate) fn validate_score(score: &EventList) -> Result<(), String> {
                 {
                     return Err("Invalid isolated note state or effect route".into());
                 }
-                let release =
+                let mut release =
                     timing.seconds_at(event.time + gate) + instrument.release.unwrap_or(0.3);
+                if let Some(cue) = &instrument.voice_cue {
+                    vocal_text += cue.text.len();
+                    if vocal_text > crate::vocal::MAX_SCORE_TEXT {
+                        return Err("Song exceeds the voice text budget".into());
+                    }
+                    if !cue.pitched {
+                        release = release.max(timing.seconds_at(event.time) + 0.35 * cue.text.len() as f64);
+                    }
+                } else if instrument.voice.is_some() {
+                    return Err("A Voice note needs quoted text".into());
+                }
                 last_release = last_release.max(release);
             }
             EventKind::TrackStart { track_name, .. } => {

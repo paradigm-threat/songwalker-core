@@ -808,9 +808,11 @@ impl<'a> Timeline<'a> {
                 gate,
                 velocity,
                 state,
+                instrument,
                 ..
             } = &mut event.kind
             {
+                if let Some(cue) = &mut instrument.voice_cue { cue.call = call.order; }
                 *gate = call
                     .beats(*gate, self.reference_bpm)?
                     .min((call.gate - event.time).max(0.0));

@@ -14,6 +14,8 @@ pub mod envelope;
 pub mod filter;
 pub mod mixer;
 pub mod oscillator;
+mod english;
+mod vocal;
 pub mod renderer;
 pub mod reverb;
 pub mod sampler;

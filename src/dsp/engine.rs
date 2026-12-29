@@ -18,6 +18,8 @@ use super::mixer::Mixer;
 use super::reverb::Reverb;
 use super::sampler::{Sampler, SamplerVoice};
 use super::voice::Voice;
+use super::vocal::{PreparedVoice, VocalVoice};
+use crate::vocal::VocalOverlap;
 
 /// A registered preset — either a sampler or a composite instrument.
 #[derive(Debug, Clone)]
@@ -31,6 +33,7 @@ pub enum RegisteredPreset {
 enum ActiveVoice {
     Oscillator(Voice),
     Sampler(SamplerVoice),
+    Vocal(Box<VocalVoice>),
     /// Composite voice: multiple sub-voices that play together.
     /// The usize is the release_sample for the composite group.
     Composite(Vec<CompositeVoice>, usize),
@@ -41,6 +44,7 @@ impl ActiveVoice {
         match self {
             ActiveVoice::Oscillator(v) => v.next_sample(),
             ActiveVoice::Sampler(v) => v.next_sample(),
+            ActiveVoice::Vocal(v) => v.next(),
             ActiveVoice::Composite(voices, _) => {
                 let mut sum = 0.0;
                 for v in voices.iter_mut() {
@@ -60,6 +64,7 @@ impl ActiveVoice {
         match self {
             ActiveVoice::Oscillator(v) => v.note_off(),
             ActiveVoice::Sampler(v) => v.note_off(),
+            ActiveVoice::Vocal(_) => {},
             ActiveVoice::Composite(voices, _) => {
                 for v in voices.iter_mut() {
                     v.note_off();
@@ -72,6 +77,7 @@ impl ActiveVoice {
         match self {
             ActiveVoice::Oscillator(v) => v.is_finished(),
             ActiveVoice::Sampler(v) => v.is_finished(),
+            ActiveVoice::Vocal(v) => v.finished(),
             ActiveVoice::Composite(voices, _) => voices.iter().all(|v| v.is_finished()),
         }
     }
@@ -80,6 +86,7 @@ impl ActiveVoice {
         match self {
             ActiveVoice::Oscillator(v) => v.release_sample,
             ActiveVoice::Sampler(v) => v.release_sample,
+            ActiveVoice::Vocal(_) => usize::MAX,
             ActiveVoice::Composite(_, rs) => *rs,
         }
     }
@@ -181,6 +188,61 @@ struct ScheduledNote {
     /// Instrument configuration for this note.
     instrument: InstrumentConfig,
     route: VoiceRoute,
+    vocal: Option<PreparedVoice>,
+}
+
+fn grouped_syllables(notes: &[ScheduledNote]) -> HashMap<usize, Vec<super::english::Phone>> {
+    let mut unfinished = HashMap::<(usize, usize), Vec<usize>>::new();
+    let mut prepared = HashMap::new();
+    for (index, note) in notes.iter().enumerate() {
+        let (Some(cue), Some(instrument)) = (&note.instrument.voice_cue, note.instrument.voice_id)
+            else { continue };
+        let key = (cue.call, instrument);
+        if !cue.pitched {
+            unfinished.remove(&key);
+        } else if cue.text.ends_with('-') {
+            unfinished.entry(key).or_default().push(index);
+        } else if let Some(mut parts) = unfinished.remove(&key) {
+            parts.push(index);
+            let words: Vec<&str> = parts.iter().map(|&part| {
+                notes[part].instrument.voice_cue.as_ref().expect("voice cue").text.as_str()
+            }).collect();
+            if let Some(syllables) = super::english::pronounce_syllables(&words) {
+                prepared.extend(parts.into_iter().zip(syllables));
+            }
+        }
+    }
+    prepared
+}
+
+fn prepare_vocals(notes: &mut [ScheduledNote], rate: f64) {
+    let mut syllables = grouped_syllables(notes);
+    let mut latest = HashMap::new();
+    for index in 0..notes.len() {
+        let note = &notes[index];
+        let (Some(cue), Some(settings), Some(instrument)) = (
+            &note.instrument.voice_cue, note.instrument.voice, note.instrument.voice_id,
+        ) else { continue; };
+        let pitch = cue.pitched.then_some(note.frequency);
+        let length = note.release_sample - note.start_sample;
+        let mut plan = match syllables.remove(&index) {
+            Some(phones) => PreparedVoice::from_phones(&cue.text, &phones, settings, pitch, length, rate),
+            None => PreparedVoice::new(&cue.text, settings, pitch, length, rate),
+        };
+        if cue.pitched && settings.overlap != VocalOverlap::Polyphonic && plan.frames > 0 {
+            let key = (cue.call, instrument);
+            let previous: Option<usize> = latest.insert(key, index);
+            if let Some(prior) = previous {
+                let older = &notes[prior];
+                if older.start_sample < note.start_sample && older.release_sample > note.start_sample {
+                    plan.previous = Some(prior);
+                    plan.bend_frames = (older.release_sample - note.start_sample).min(note.release_sample - note.start_sample);
+                    plan.hold = settings.overlap == VocalOverlap::Hold;
+                }
+            }
+        }
+        notes[index].vocal = Some(plan);
+    }
 }
 
 #[derive(Clone)]
@@ -516,15 +578,40 @@ impl RenderCursor {
                 if note.start_sample > self.position {
                     break;
                 }
-                if self.voices.len() < self.engine.max_voices
-                    && let Some(voice) = self.engine.start_voice(note)
-                {
-                    let gain = self.monitor_mix.gain(note.route) * note.gain;
+                let gain = self.monitor_mix.gain(note.route) * note.gain;
+                let voice = if let Some(plan) = &note.vocal {
+                    let mut plan = plan.clone();
+                    let previous = plan.previous.and_then(|id| self.voices.iter().position(|voice| {
+                        matches!(&voice.voice, ActiveVoice::Vocal(vocal) if vocal.id == id)
+                    }));
+                    if let Some(previous) = previous {
+                        let previous_voice = &mut self.voices[previous];
+                        if let ActiveVoice::Vocal(vocal) = &mut previous_voice.voice {
+                            plan.start_hz = vocal.frequency();
+                            if plan.hold {
+                                vocal.retarget(&plan, self.next_note, note.velocity);
+                                previous_voice.route = note.route;
+                                previous_voice.note_gain = note.gain;
+                                previous_voice.target = gain;
+                                previous_voice.ramp_frames = Self::BLOCK_SIZE;
+                                self.next_note += 1;
+                                continue;
+                            }
+                        }
+                        self.voices.remove(previous);
+                    } else {
+                        plan.start_hz = plan.target_hz;
+                        plan.bend_frames = 0;
+                    }
+                    (self.voices.len() < self.engine.max_voices).then(|| {
+                        ActiveVoice::Vocal(Box::new(VocalVoice::new(&plan, self.next_note, self.engine.sample_rate, note.velocity)))
+                    })
+                } else if self.voices.len() < self.engine.max_voices {
+                    self.engine.start_voice(note)
+                } else { None };
+                if let Some(voice) = voice {
                     self.voices.push(RoutedVoice {
-                        voice,
-                        route: note.route,
-                        note_gain: note.gain,
-                        gain, target: gain, ramp_frames: 0,
+                        voice, route: note.route, note_gain: note.gain, gain, target: gain, ramp_frames: 0,
                     });
                 }
                 self.next_note += 1;
@@ -933,6 +1020,7 @@ impl AudioEngine {
                         gain: state.as_ref().map_or(1.0, |state| state.gain),
                         velocity: *velocity / 127.0,
                         instrument: instrument.clone(),
+                        vocal: None,
                         route: VoiceRoute {
                             placement: origins.get(index).and_then(|origin| origin.placement),
                             instrument: origins.get(index).and_then(|origin| origin.instrument),
@@ -948,6 +1036,7 @@ impl AudioEngine {
 
         // Sort by start time
         scheduled.sort_by_key(|n| n.start_sample);
+        prepare_vocals(&mut scheduled, self.sample_rate);
 
         // Compute total output length based on EndMode
         let effects = StreamEffects::for_score(event_list, self.sample_rate, timing.bpm, room);
@@ -986,8 +1075,10 @@ impl AudioEngine {
                 let max_release = scheduled
                     .iter()
                     .map(|n| {
-                        let rel = self.release_seconds(&n.instrument);
-                        n.release_sample + (rel * self.sample_rate) as usize
+                        n.vocal.as_ref().map_or_else(
+                            || n.release_sample + (self.release_seconds(&n.instrument) * self.sample_rate) as usize,
+                            |voice| n.start_sample + voice.frames,
+                        )
                     })
                     .max()
                     .unwrap_or(0);
@@ -998,8 +1089,11 @@ impl AudioEngine {
                 let max_tail = scheduled
                     .iter()
                     .map(|n| {
-                        let rel = self.release_seconds(&n.instrument);
-                        n.release_sample + (rel * self.sample_rate) as usize + effects_tail_samples
+                        let end = n.vocal.as_ref().map_or_else(
+                            || n.release_sample + (self.release_seconds(&n.instrument) * self.sample_rate) as usize,
+                            |voice| n.start_sample + voice.frames,
+                        );
+                        end + effects_tail_samples
                     })
                     .max()
                     .unwrap_or(0);

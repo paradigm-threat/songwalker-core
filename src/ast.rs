@@ -105,6 +105,16 @@ pub enum TrackStatement {
         /// Source byte offset (end).
         span_end: usize,
     },
+    /// Quoted English text, optionally followed by a sung pitch.
+    SpokenOrSung {
+        text: String,
+        pitch: Option<Expr>,
+        velocity: Option<f64>,
+        audible_duration: Option<DurationExpr>,
+        step_duration: Option<DurationExpr>,
+        span_start: usize,
+        span_end: usize,
+    },
     /// `[C3@2, E3, G3]@dur /step`
     Chord {
         notes: Vec<ChordNote>,
@@ -229,6 +239,7 @@ impl TrackStatement {
     pub fn span(&self) -> (usize, usize) {
         match self {
             TrackStatement::NoteEvent { span_start, span_end, .. }
+            | TrackStatement::SpokenOrSung { span_start, span_end, .. }
             | TrackStatement::Chord { span_start, span_end, .. }
             | TrackStatement::Rest { span_start, span_end, .. }
             | TrackStatement::Assignment { span_start, span_end, .. }
