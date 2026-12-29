@@ -54,6 +54,12 @@ pub struct InstrumentConfig {
     /// Low-pass cutoff in Hz.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lowpass: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cutoff: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resonance: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cutoff_envelope: Option<FilterEnvelope>,
     /// High-pass cutoff in Hz.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub highpass: Option<f64>,
@@ -103,6 +109,9 @@ impl Default for InstrumentConfig {
             partials: None,
             brightness: None,
             lowpass: None,
+            cutoff: None,
+            resonance: None,
+            cutoff_envelope: None,
             highpass: None,
             tremolo_rate: None,
             tremolo_depth: None,
@@ -121,6 +130,65 @@ impl Default for InstrumentConfig {
             chip: None,
             chip_id: None,
         }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct FilterEnvelope {
+    pub attack: f64,
+    pub decay: f64,
+    pub sustain: f64,
+    pub release: f64,
+    pub depth: f64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum TrackParameter {
+    Volume,
+    Expression,
+    PitchBend,
+    Cutoff,
+    Resonance,
+}
+
+impl TrackParameter {
+    pub(crate) fn parse(name: &str) -> Option<Self> {
+        match name {
+            "volume" => Some(Self::Volume),
+            "expression" => Some(Self::Expression),
+            "pitchBend" => Some(Self::PitchBend),
+            "cutoff" => Some(Self::Cutoff),
+            "resonance" => Some(Self::Resonance),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn accepts(self, value: f64) -> bool {
+        match self {
+            Self::Volume | Self::Expression => (0.0..=1.0).contains(&value),
+            Self::PitchBend => (-96.0..=96.0).contains(&value),
+            Self::Cutoff | Self::Resonance => (0.0..=127.0).contains(&value),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TrackCurve {
+    pub parameter: TrackParameter,
+    /// Offsets in song beats, relative to the assignment.
+    pub points: Vec<[f64; 2]>,
+}
+
+impl TrackCurve {
+    pub(crate) const MAX_POINTS: usize = 8192;
+
+    pub(crate) fn valid(&self) -> bool {
+        (1..=Self::MAX_POINTS).contains(&self.points.len())
+            && self.points.iter().all(|[beat, value]| {
+                beat.is_finite() && *beat >= 0.0 && self.parameter.accepts(*value)
+            })
+            && self.points.windows(2).all(|pair| pair[0][0] < pair[1][0])
     }
 }
 
@@ -176,6 +244,7 @@ pub enum EventKind {
     SetProperty { target: String, value: String },
     /// An ordered effect route owned by one call. Notes reference it by ID.
     EffectRoute { id: u32, effects: Vec<Effect> },
+    TrackAutomation { id: usize, curves: Vec<TrackCurve> },
     /// A shared value changes at this event's playback position.
     SongWrite { property: String, value: f64 },
     /// Preset reference (for compile-time extraction / preloading).
@@ -188,6 +257,8 @@ pub struct NoteState {
     pub beats_per_minute: f64,
     pub gain: f64,
     pub effect_route: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub automation_route: Option<usize>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -688,6 +759,25 @@ fn oscillator(ctx: &CompileCtx, argument: Option<&Expr>) -> Result<InstrumentCon
             config.waveform.clone_from(waveform);
             continue;
         }
+        if canonical == "cutoffEnvelope" {
+            let Expr::ObjectLit(fields) = value else {
+                return Err("cutoffEnvelope needs an object with attack, decay, sustain, release, and depth".into());
+            };
+            let mut envelope = FilterEnvelope { attack: 0.01, decay: 0.1, sustain: 0.7, release: 0.3, depth: 1.0 };
+            for (key, expr) in fields {
+                let value = numeric_value(ctx, expr).ok_or_else(|| format!("cutoffEnvelope.{key} needs a number"))?;
+                match key.as_str() {
+                    "attack" => envelope.attack = value,
+                    "decay" => envelope.decay = value,
+                    "sustain" => envelope.sustain = value,
+                    "release" => envelope.release = value,
+                    "depth" => envelope.depth = value,
+                    _ => return Err(format!("Unknown cutoff envelope property '{key}'")),
+                }
+            }
+            config.cutoff_envelope = Some(envelope);
+            continue;
+        }
         if canonical == "partials" {
             let Expr::Array(partials) = value else {
                 return Err("Additive partials require an array of gains".into());
@@ -710,6 +800,8 @@ fn oscillator(ctx: &CompileCtx, argument: Option<&Expr>) -> Result<InstrumentCon
             "detune" => config.detune = Some(value),
             "mixer" => config.mixer = Some(value),
             "lowpass" => config.lowpass = Some(value),
+            "cutoff" => config.cutoff = Some(value),
+            "resonance" => config.resonance = Some(value),
             "highpass" => config.highpass = Some(value),
             "tremoloRate" => config.tremolo_rate = Some(value),
             "tremoloDepth" => config.tremolo_depth = Some(value),

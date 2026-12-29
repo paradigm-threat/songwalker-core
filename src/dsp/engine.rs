@@ -7,8 +7,9 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
-use crate::compiler::{EditorOrigin, Effect, EndMode, EventKind, EventList, InstrumentConfig};
+use crate::compiler::{EditorOrigin, Effect, EndMode, EventKind, EventList, InstrumentConfig, TrackParameter};
 use super::automation::Automation;
+use super::track_automation::{TrackAutomation, VoiceFilter};
 
 use super::chorus::Chorus;
 use super::composite::{CompositeInstrument, CompositeVoice};
@@ -68,7 +69,7 @@ impl ChipVoice {
         }
     }
 
-    fn next_sample(&mut self) -> (f64, f64) {
+    fn next_sample(&mut self, bend: f64) -> (f64, f64) {
         let frames = self.buffer.left.len();
         if frames == 0 || self.fade <= 0.0 {
             return (0.0, 0.0);
@@ -86,7 +87,7 @@ impl ChipVoice {
         let next = (index + 1).min(frames - 1);
         let left = f64::from(self.buffer.left[index]) * (1.0 - frac) + f64::from(self.buffer.left[next]) * frac;
         let right = f64::from(self.buffer.right[index]) * (1.0 - frac) + f64::from(self.buffer.right[next]) * frac;
-        self.cursor += self.step;
+        self.cursor += self.step * if self.buffer.pitched && bend != 0.0 { (bend / 12.0).exp2() } else { 1.0 };
         if self.released {
             self.fade -= 0.002;
         }
@@ -124,16 +125,16 @@ enum ActiveVoice {
 }
 
 impl ActiveVoice {
-    fn next_sample(&mut self) -> f64 {
+    fn next_sample(&mut self, bend: f64) -> f64 {
         match self {
-            ActiveVoice::Oscillator(v) => v.next_sample(),
-            ActiveVoice::Sampler(v) => v.next_sample(),
+            ActiveVoice::Oscillator(v) => v.next_sample_bent(bend * 100.0),
+            ActiveVoice::Sampler(v) => v.next_sample_bent((bend / 12.0).exp2()),
             ActiveVoice::Vocal(v) => v.next(),
-            ActiveVoice::Chip(v) => v.next_sample().0,
+            ActiveVoice::Chip(v) => v.next_sample(bend).0,
             ActiveVoice::Composite(voices, _) => {
                 let mut sum = 0.0;
                 for v in voices.iter_mut() {
-                    sum += v.next_sample();
+                    sum += v.next_sample_bent(bend);
                 }
                 // Normalize by number of voices to prevent clipping
                 if voices.len() > 1 {
@@ -277,6 +278,7 @@ struct ScheduledNote {
     instrument: InstrumentConfig,
     route: VoiceRoute,
     vocal: Option<PreparedVoice>,
+    automation: Option<Arc<TrackAutomation>>,
 }
 
 fn grouped_syllables(notes: &[ScheduledNote]) -> HashMap<usize, Vec<super::english::Phone>> {
@@ -381,6 +383,9 @@ struct RoutedVoice {
     gain: f64,
     target: f64,
     ramp_frames: usize,
+    automation: Option<Arc<TrackAutomation>>,
+    filter: Option<VoiceFilter>,
+    sample_rate: f64,
 }
 
 impl RoutedVoice {
@@ -391,25 +396,28 @@ impl RoutedVoice {
         }
     }
 
-    fn next_sample(&mut self) -> f64 {
-        self.next_frame().0
-    }
-
-    fn next_frame(&mut self) -> (f64, f64) {
+    fn next_frame(&mut self, frame: usize, overrides: &[(TrackParameter, f64)]) -> (f64, f64) {
         if self.ramp_frames > 0 {
             self.gain += (self.target - self.gain) / self.ramp_frames as f64;
             self.ramp_frames -= 1;
         }
-        match &mut self.voice {
-            ActiveVoice::Chip(voice) => {
-                let (left, right) = voice.next_sample();
-                (left * self.gain, right * self.gain)
-            }
+        let mut values = self.automation.as_ref().map_or_else(Default::default, |curve| curve.at(frame));
+        for &(parameter, value) in overrides {
+            values.set(parameter, value);
+        }
+        if self.filter.is_none() && (values.cutoff.is_some() || values.resonance.is_some()) {
+            self.filter = Some(VoiceFilter::new(self.sample_rate, &InstrumentConfig::default()));
+        }
+        let dry = match &mut self.voice {
+            ActiveVoice::Chip(voice) => voice.next_sample(values.bend),
             _ => {
-                let sample = self.voice.next_sample() * self.gain;
+                let sample = self.voice.next_sample(values.bend);
                 (sample, sample)
             }
-        }
+        };
+        let (left, right) = self.filter.as_mut().map_or(dry, |filter| filter.apply(dry, values));
+        let gain = self.gain * values.gain();
+        (left * gain, right * gain)
     }
 }
 
@@ -640,6 +648,8 @@ pub struct RenderCursor {
     ordered_effect_settings: Vec<(u32, Vec<Effect>)>,
     track_effects: Vec<StreamEffects>,
     track_inputs: Vec<[f64; RenderCursor::BLOCK_SIZE]>,
+    live_placements: HashSet<usize>,
+    live_values: Vec<(TrackParameter, f64)>,
     checkpoints: VecDeque<RenderCheckpoint>,
     loop_checkpoint: Option<RenderCheckpoint>,
     checkpoint_interval: usize,
@@ -710,6 +720,7 @@ impl RenderCursor {
                             if plan.hold {
                                 vocal.retarget(&plan, self.next_note, note.velocity);
                                 previous_voice.route = note.route;
+                                previous_voice.automation = note.automation.clone();
                                 previous_voice.note_gain = note.gain;
                                 previous_voice.target = gain;
                                 previous_voice.ramp_frames = Self::BLOCK_SIZE;
@@ -731,6 +742,12 @@ impl RenderCursor {
                 if let Some(voice) = voice {
                     self.voices.push(RoutedVoice {
                         voice, route: note.route, note_gain: note.gain, gain, target: gain, ramp_frames: 0,
+                        automation: note.automation.clone(),
+                        sample_rate: self.engine.sample_rate,
+                        filter: (note.instrument.cutoff.is_some() || note.instrument.resonance.is_some()
+                            || note.instrument.cutoff_envelope.is_some()
+                            || note.automation.as_ref().is_some_and(|curve| curve.filters()))
+                            .then(|| VoiceFilter::new(self.engine.sample_rate, &note.instrument)),
                     });
                 }
                 self.next_note += 1;
@@ -752,6 +769,9 @@ impl RenderCursor {
                 let release = voice.voice.release_sample();
                 if release == self.position {
                     voice.voice.note_off();
+                    if let Some(filter) = &mut voice.filter {
+                        filter.release();
+                    }
                 } else if release > self.position {
                     end = end.min(release);
                 }
@@ -763,14 +783,19 @@ impl RenderCursor {
                 input[..count].fill(0.0);
             }
             for voice in &mut self.voices {
+                let live = if voice.route.placement.is_some_and(|id| self.live_placements.contains(&id)) {
+                    self.live_values.as_slice()
+                } else {
+                    &[]
+                };
                 if let Some(bus) = voice.route.effects {
-                    for input in &mut self.track_inputs[bus][..count] {
-                        let (left, right) = voice.next_frame();
+                    for (index, input) in self.track_inputs[bus][..count].iter_mut().enumerate() {
+                        let (left, right) = voice.next_frame(self.position + index, live);
                         *input += 0.5 * (left + right);
                     }
                 } else {
                     for index in 0..count {
-                        let (left, right) = voice.next_frame();
+                        let (left, right) = voice.next_frame(self.position + index, live);
                         self.mixer.add_stereo(index, left, right);
                     }
                 }
@@ -901,6 +926,8 @@ impl RenderCursor {
             ordered_effect_settings: self.ordered_effect_settings.clone(),
             track_effects,
             track_inputs: vec![[0.0; Self::BLOCK_SIZE]; self.track_inputs.len()],
+            live_placements: HashSet::new(),
+            live_values: Vec::new(),
             checkpoints: VecDeque::new(),
             loop_checkpoint: None,
             checkpoint_interval: self.checkpoint_interval,
@@ -949,6 +976,24 @@ impl RenderCursor {
         self.effects.clone_from(&saved.effects);
         self.automation.clone_from(&saved.automation);
         self.track_effects.clone_from(&saved.track_effects);
+    }
+
+    pub(crate) fn set_live_parameter(&mut self, placements: &[u32], parameter: TrackParameter, value: f64) {
+        if placements.len() != self.live_placements.len()
+            || !placements.iter().all(|&id| self.live_placements.contains(&(id as usize))) {
+            self.live_placements = placements.iter().map(|&id| id as usize).collect();
+            self.live_values.clear();
+        }
+        if let Some((_, previous)) = self.live_values.iter_mut().find(|(key, _)| *key == parameter) {
+            *previous = value;
+        } else {
+            self.live_values.push((parameter, value));
+        }
+    }
+
+    pub(crate) fn clear_live_parameters(&mut self) {
+        self.live_values.clear();
+        self.live_placements.clear();
     }
 
     pub(crate) fn set_monitor_mix(&mut self, audition: Option<&[u32]>, muted: &[u32], backing: f64) {
@@ -1133,6 +1178,11 @@ impl AudioEngine {
         }
         let track_inputs = vec![[0.0; RenderCursor::BLOCK_SIZE]; track_effects.len()];
 
+        let track_automation: HashMap<_, _> = event_list.events.iter().filter_map(|event| {
+            let EventKind::TrackAutomation { id, curves } = &event.kind else { return None };
+            Some((*id, Arc::new(TrackAutomation::new(event.time, self.sample_rate * 60.0 / bpm, curves.clone()))))
+        }).collect();
+
         // Collect note events with their sample timings
         let mut scheduled: Vec<ScheduledNote> = Vec::new();
         for (index, evt) in event_list.events.iter().enumerate() {
@@ -1162,6 +1212,8 @@ impl AudioEngine {
                         velocity: *velocity / 127.0,
                         instrument: instrument.clone(),
                         vocal: None,
+                        automation: state.as_ref().and_then(|state| state.automation_route)
+                            .and_then(|id| track_automation.get(&id)).cloned(),
                         route: VoiceRoute {
                             placement: origins.get(index).and_then(|origin| origin.placement),
                             instrument: origins.get(index).and_then(|origin| origin.instrument),
@@ -1258,6 +1310,8 @@ impl AudioEngine {
             ordered_effect_settings,
             track_effects,
             track_inputs,
+            live_placements: HashSet::new(),
+            live_values: Vec::new(),
             checkpoints: VecDeque::new(),
             loop_checkpoint: None,
             checkpoint_interval: ((self.sample_rate * 15.0) as usize).max(1),

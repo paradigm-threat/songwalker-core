@@ -149,6 +149,10 @@ impl Voice {
 
     /// Generate the next sample.
     pub fn next_sample(&mut self) -> f64 {
+        self.next_sample_bent(0.0)
+    }
+
+    pub(crate) fn next_sample_bent(&mut self, cents: f64) -> f64 {
         if self.finished {
             return 0.0;
         }
@@ -167,12 +171,14 @@ impl Voice {
                     sweep.until_update -= 1;
                 }
             }
-            let osc = if modulation.vibrato_depth > 0.0 {
-                self.oscillator.next_sample_with_vibrato(phase * modulation.vibrato_depth)
+            let osc = if modulation.vibrato_depth > 0.0 || cents != 0.0 {
+                self.oscillator.next_sample_with_vibrato(phase * modulation.vibrato_depth + cents)
             } else {
                 self.oscillator.next_sample()
             };
             (osc, 1.0 - modulation.tremolo_depth * (1.0 - phase) * 0.5)
+        } else if cents != 0.0 {
+            (self.oscillator.next_sample_with_vibrato(cents), 1.0)
         } else {
             (self.oscillator.next_sample(), 1.0)
         };

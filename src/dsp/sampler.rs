@@ -323,6 +323,10 @@ impl SamplerVoice {
 
     /// Generate the next audio sample.
     pub fn next_sample(&mut self) -> f64 {
+        self.next_sample_bent(1.0)
+    }
+
+    pub(crate) fn next_sample_bent(&mut self, ratio: f64) -> f64 {
         if self.finished {
             return 0.0;
         }
@@ -331,7 +335,7 @@ impl SamplerVoice {
         let sample = self.buffer.read_interpolated(self.position);
 
         // Advance position
-        let step = self.playback_rate * self.sample_rate_ratio;
+        let step = self.playback_rate * self.sample_rate_ratio * ratio;
         self.position += step;
 
         // Handle looping

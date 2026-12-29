@@ -225,7 +225,16 @@ pub(crate) fn validate_instrument(instrument: &InstrumentConfig) -> Result<(), S
     } else if instrument.partials.is_some() || instrument.brightness.is_some() {
         return Err("Partials and brightness require an additive oscillator".into());
     }
+    if instrument.cutoff_envelope.is_some_and(|env| {
+        [env.attack, env.decay, env.release].iter().any(|n| !(0.0..=120.0).contains(n))
+            || !(0.0..=1.0).contains(&env.sustain)
+            || !(-1.0..=1.0).contains(&env.depth)
+    }) {
+        return Err("Invalid cutoff envelope settings".into());
+    }
     for (name, value, low, high) in [
+        ("cutoff", instrument.cutoff, 0.0, 127.0),
+        ("resonance", instrument.resonance, 0.0, 127.0),
         ("attack", instrument.attack, 0.0, 120.0),
         ("decay", instrument.decay, 0.0, 120.0),
         ("release", instrument.release, 0.0, 120.0),
@@ -275,6 +284,8 @@ pub(crate) fn validate_score(score: &EventList) -> Result<(), String> {
     let mut last_release = 0.0f64;
     let mut vocal_text = 0;
     let mut routes = HashSet::new();
+    let mut automation_routes = HashSet::new();
+    let mut automation_points = 0;
     let mut route_buffer_seconds = 0.0;
     let mut song_bpm = timing.bpm;
     let mut song_delay_beats = None;
@@ -302,7 +313,8 @@ pub(crate) fn validate_score(score: &EventList) -> Result<(), String> {
                 validate_instrument(instrument)?;
                 if state.as_ref().is_some_and(|state| !(100.0..=1000.0).contains(&state.tuning_pitch)
                     || !(6.0..=600.0).contains(&state.beats_per_minute) || !(0.0..=1.0).contains(&state.gain)
-                    || state.effect_route.is_some_and(|id| !routes.contains(&id)))
+                    || state.effect_route.is_some_and(|id| !routes.contains(&id))
+                    || state.automation_route.is_some_and(|id| !automation_routes.contains(&id)))
                 {
                     return Err("Invalid isolated note state or effect route".into());
                 }
@@ -337,6 +349,16 @@ pub(crate) fn validate_score(score: &EventList) -> Result<(), String> {
                     })
                 {
                     return Err("Invalid ordered effect route".into());
+                }
+            }
+            EventKind::TrackAutomation { id, curves } => {
+                let mut parameters = HashSet::new();
+                automation_points += curves.iter().map(|curve| curve.points.len()).sum::<usize>();
+                if !automation_routes.insert(*id) || curves.is_empty() || curves.len() > 5
+                    || automation_points > 131_072
+                    || curves.iter().any(|curve| !parameters.insert(curve.parameter) || !curve.valid())
+                {
+                    return Err("Invalid track automation or exceeded point budget".into());
                 }
             }
             EventKind::SongWrite { property, value } => {

@@ -129,6 +129,7 @@ struct TrackState {
     gain: f64,
     values: Rc<HashMap<String, f64>>,
     effects: Rc<Vec<EffectDefinition>>,
+    automation_route: Option<usize>,
 }
 
 struct Body<'a> {
@@ -259,6 +260,7 @@ pub(super) fn compile(ctx: &mut CompileCtx, program: &Program) -> Result<(), Str
             gain: 1.0,
             values: Rc::default(),
             effects: Rc::default(),
+            automation_route: None,
         },
     });
 
@@ -478,6 +480,44 @@ impl<'a> Timeline<'a> {
                 valid_duration(length)?;
                 write(ctx, target, length)
             }
+            "track.automation" => {
+                let Expr::ObjectLit(properties) = value else {
+                    return Err("track.automation needs an object of named curves".into());
+                };
+                if properties.is_empty() || properties.len() > 5
+                    || call.state.automation_route == Some(call.order)
+                {
+                    return Err("Use one track.automation block per call with one to five curves.".into());
+                }
+                let mut used = HashSet::new();
+                let mut curves = Vec::with_capacity(properties.len());
+                for (name, points) in properties {
+                    let parameter = TrackParameter::parse(name)
+                        .ok_or_else(|| format!("Unknown automation target '{name}'"))?;
+                    if !used.insert(parameter) {
+                        return Err(format!("Duplicate automation target '{name}'"));
+                    }
+                    let Expr::Array(points) = points else {
+                        return Err(format!("{name} needs an array of [beat, value] points"));
+                    };
+                    if points.len() > TrackCurve::MAX_POINTS {
+                        return Err(format!("{name} exceeds the automation point limit"));
+                    }
+                    let points = points.iter().map(|point| {
+                        let Expr::Array(pair) = point else { return None };
+                        let [beat, value] = pair.as_slice() else { return None };
+                        Some([numeric_value(ctx, beat)?, numeric_value(ctx, value)?])
+                    }).collect::<Option<Vec<_>>>()
+                        .ok_or_else(|| format!("{name} needs numeric [beat, value] points"))?;
+                    let curve = TrackCurve { parameter, points };
+                    if !curve.valid() {
+                        return Err(format!("{name} needs increasing beats and values in range"));
+                    }
+                    curves.push(curve);
+                }
+                call.state.automation_route = Some(call.order);
+                ctx.emit(EventKind::TrackAutomation { id: call.order, curves })
+            }
             "track.effects" => {
                 let Expr::Array(effects) = value else {
                     return Err("track.effects needs an array".into());
@@ -506,6 +546,11 @@ impl<'a> Timeline<'a> {
             }
             "track.tuningPitch" => {
                 call.state.tuning = number(ctx, target, value, 100.0, 1000.0)?;
+                Ok(())
+            }
+            "track.cutoff" | "track.resonance" => {
+                let value = number(ctx, target, value, 0.0, 127.0)?;
+                Rc::make_mut(&mut call.state.values).insert(target.to_owned(), value);
                 Ok(())
             }
             "track.gain" => {
@@ -813,6 +858,12 @@ impl<'a> Timeline<'a> {
             } = &mut event.kind
             {
                 if let Some(cue) = &mut instrument.voice_cue { cue.call = call.order; }
+                if let Some(cutoff) = call.state.values.get("track.cutoff").copied() {
+                    instrument.cutoff = Some(cutoff);
+                }
+                if let Some(resonance) = call.state.values.get("track.resonance").copied() {
+                    instrument.resonance = Some(resonance);
+                }
                 *gate = call
                     .beats(*gate, self.reference_bpm)?
                     .min((call.gate - event.time).max(0.0));
@@ -822,6 +873,7 @@ impl<'a> Timeline<'a> {
                     beats_per_minute: call.state.tempo,
                     gain: call.state.gain,
                     effect_route: call.route.as_ref().map(|(id, _)| *id),
+                    automation_route: call.state.automation_route,
                 });
                 if let (Some(id), Some(placements)) = (call.placement, &mut ctx.placements) {
                     placements[id].end_beat = placements[id].end_beat.max(event.time + *gate);

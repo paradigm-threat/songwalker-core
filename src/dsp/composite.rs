@@ -177,6 +177,13 @@ impl CompositeVoice {
         }
     }
 
+    pub(crate) fn next_sample_bent(&mut self, semitones: f64) -> f64 {
+        match self {
+            CompositeVoice::Sampler(v) => v.next_sample_bent((semitones / 12.0).exp2()),
+            CompositeVoice::Oscillator(v) => v.next_sample_bent(semitones * 100.0),
+        }
+    }
+
     pub fn note_off(&mut self) {
         match self {
             CompositeVoice::Sampler(v) => v.note_off(),

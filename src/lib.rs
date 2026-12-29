@@ -568,6 +568,16 @@ impl SongStream {
         self.cursor.set_monitor_mix(audition.then_some(placements), muted, backing);
     }
 
+    pub fn set_live_parameter(&mut self, placements: &[u32], name: &str, value: f64) {
+        if let Some(parameter) = compiler::TrackParameter::parse(name).filter(|parameter| parameter.accepts(value)) {
+            self.cursor.set_live_parameter(placements, parameter, value);
+        }
+    }
+
+    pub fn clear_live_parameters(&mut self) {
+        self.cursor.clear_live_parameters();
+    }
+
     /// Compile a revised schedule against the same prepared instrument assets.
     pub fn edited_document(&self, document: &SongDocument) -> Result<SongStream, JsValue> {
         if document.presets.iter().any(|name| !self.cursor.has_preset(name)) {
@@ -752,6 +762,66 @@ pub fn render_single_note(
     };
 
     Ok(capped.iter().map(|&s| s as f32).collect())
+}
+
+/// One live built-in oscillator voice for real-time MIDI audition.
+#[wasm_bindgen]
+pub struct MidiVoice {
+    voice: dsp::voice::Voice,
+    filter: dsp::track_automation::VoiceFilter,
+    values: dsp::track_automation::TrackValues,
+}
+
+#[wasm_bindgen]
+impl MidiVoice {
+    #[wasm_bindgen(constructor)]
+    pub fn new(pitch: &str, velocity: f64, tuning_hz: f64, rate: u32, instrument: &str) -> Result<MidiVoice, JsValue> {
+        validate_sample_rate(rate)?;
+        let instrument: compiler::InstrumentConfig = serde_json::from_str(instrument)
+            .map_err(|error| JsValue::from_str(&error.to_string()))?;
+        package::validate_instrument(&instrument).map_err(|error| JsValue::from_str(&error))?;
+        let frequency = dsp::engine::note_to_frequency_with_tuning(pitch, tuning_hz)
+            .filter(|frequency| frequency.is_finite() && *frequency > 0.0)
+            .ok_or_else(|| JsValue::from_str("Invalid MIDI preview pitch"))?;
+        let mut voice = dsp::voice::Voice::with_config(f64::from(rate), &instrument);
+        voice.note_on(frequency, (velocity / 127.0).clamp(0.0, 1.0));
+        Ok(Self {
+            voice,
+            filter: dsp::track_automation::VoiceFilter::new(f64::from(rate), &instrument),
+            values: Default::default(),
+        })
+    }
+
+    pub fn release(&mut self) {
+        self.voice.note_off();
+        self.filter.release();
+    }
+
+    pub fn set_parameter(&mut self, name: &str, value: f64) {
+        if let Some(parameter) = compiler::TrackParameter::parse(name).filter(|parameter| parameter.accepts(value)) {
+            self.values.set(parameter, value);
+        }
+    }
+
+    pub fn clear_parameter(&mut self, name: &str) {
+        match name {
+            "cutoff" => self.values.cutoff = None,
+            "resonance" => self.values.resonance = None,
+            _ => {}
+        }
+    }
+
+    pub fn render(&mut self, frames: usize) -> Vec<f32> {
+        (0..frames.min(4096)).map(|_| {
+            let dry = self.voice.next_sample_bent(self.values.bend * 100.0);
+            (self.filter.apply((dry, dry), self.values).0 * self.values.gain()) as f32
+        }).collect()
+    }
+
+    #[wasm_bindgen(getter)]
+    pub fn finished(&self) -> bool {
+        self.voice.is_finished()
+    }
 }
 
 #[cfg(test)]
