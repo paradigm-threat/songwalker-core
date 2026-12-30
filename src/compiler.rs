@@ -187,6 +187,19 @@ pub struct TrackCurve {
 impl TrackCurve {
     pub(crate) const MAX_POINTS: usize = 8192;
 
+    pub(crate) fn value_at(&self, beat: f64) -> Option<f64> {
+        let next = self.points.partition_point(|point| point[0] <= beat);
+        match next {
+            0 => None,
+            index if index == self.points.len() => Some(self.points[index - 1][1]),
+            index => {
+                let [start, first] = self.points[index - 1];
+                let [end, last] = self.points[index];
+                Some(first + (last - first) * (beat - start) / (end - start))
+            }
+        }
+    }
+
     pub(crate) fn valid(&self) -> bool {
         (1..=Self::MAX_POINTS).contains(&self.points.len())
             && self.points.iter().all(|[beat, value]| {
