@@ -448,26 +448,46 @@ fn decode_mp3(bytes: &[u8]) -> Result<Vec<f32>, String> {
     Ok(samples)
 }
 
-/// Decode WAV bytes to f32 samples.
+/// Decode WAV bytes to one mono sample per source frame.
 fn decode_wav(bytes: &[u8]) -> Result<Vec<f32>, String> {
     let cursor = std::io::Cursor::new(bytes);
-    let reader =
-        hound::WavReader::new(cursor).map_err(|e| format!("WAV decode error: {}", e))?;
-
+    let reader = hound::WavReader::new(cursor).map_err(|error| format!("WAV decode error: {error}"))?;
     let spec = reader.spec();
-    let samples: Vec<f32> = match spec.sample_format {
-        hound::SampleFormat::Int => reader
-            .into_samples::<i32>()
-            .filter_map(|s| s.ok())
-            .map(|s| s as f32 / (1 << (spec.bits_per_sample - 1)) as f32)
-            .collect(),
-        hound::SampleFormat::Float => reader
-            .into_samples::<f32>()
-            .filter_map(|s| s.ok())
-            .collect(),
+    let channels = usize::from(spec.channels);
+    let mut mono = Vec::new();
+    let mut sum = 0.0_f64;
+    let mut count = 0;
+    let mut add_sample = |sample: Result<f32, hound::Error>| -> Result<(), String> {
+        let sample = sample.map_err(|error| format!("WAV decode error: {error}"))?;
+        if !sample.is_finite() {
+            return Err("WAV contains a non-finite sample".to_string());
+        }
+        sum += f64::from(sample);
+        count += 1;
+        if count == channels {
+            mono.push((sum / channels as f64) as f32);
+            sum = 0.0;
+            count = 0;
+        }
+        Ok(())
     };
-
-    Ok(samples)
+    match spec.sample_format {
+        hound::SampleFormat::Int => {
+            let scale = 2_f32.powi(i32::from(spec.bits_per_sample) - 1);
+            for sample in reader.into_samples::<i32>() {
+                add_sample(sample.map(|value| value as f32 / scale))?;
+            }
+        }
+        hound::SampleFormat::Float => {
+            for sample in reader.into_samples::<f32>() {
+                add_sample(sample)?;
+            }
+        }
+    }
+    if count != 0 {
+        return Err("WAV ends with an incomplete frame".to_string());
+    }
+    Ok(mono)
 }
 
 /// Decode raw PCM bytes to f32 samples.
@@ -499,5 +519,42 @@ fn decode_raw_pcm(bytes: &[u8], bits_per_sample: u8) -> Vec<f32> {
                 .map(|chunk| i16::from_le_bytes([chunk[0], chunk[1]]) as f32 / 32768.0)
                 .collect()
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::decode_wav;
+    use hound::{SampleFormat, WavSpec, WavWriter};
+    use std::io::Cursor;
+
+    fn pcm32_wav(channels: u16, samples: &[i32]) -> Vec<u8> {
+        let mut buffer = Cursor::new(Vec::new());
+        let spec = WavSpec {
+            channels,
+            sample_rate: 48_000,
+            bits_per_sample: 32,
+            sample_format: SampleFormat::Int,
+        };
+        let mut writer = WavWriter::new(&mut buffer, spec).unwrap();
+        for &sample in samples {
+            writer.write_sample(sample).unwrap();
+        }
+        writer.finalize().unwrap();
+        buffer.into_inner()
+    }
+
+    #[test]
+    fn wav_downmixes_stereo_without_changing_frame_count_or_pcm_sign() {
+        let bytes = pcm32_wav(2, &[i32::MIN, 0, 1 << 30, 1 << 30]);
+        assert_eq!(decode_wav(&bytes).unwrap(), vec![-0.5, 0.5]);
+    }
+
+    #[test]
+    fn wav_preserves_mono_and_rejects_truncated_samples() {
+        let mut bytes = pcm32_wav(1, &[i32::MIN, 1 << 30]);
+        assert_eq!(decode_wav(&bytes).unwrap(), vec![-1.0, 0.5]);
+        bytes.pop();
+        assert!(decode_wav(&bytes).is_err());
     }
 }
