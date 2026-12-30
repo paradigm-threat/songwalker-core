@@ -90,6 +90,9 @@ pub struct InstrumentConfig {
     /// Preset reference name (from `loadPreset("name")`).
     /// Used for compile-time extraction and runtime preloading.
     pub preset_ref: Option<String>,
+    /// Source-only map from a quoted choir cue to an ordinary sampler preset.
+    #[serde(skip)]
+    pub choir_vowels: Option<BTreeMap<String, String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub voice: Option<VocalSettings>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -124,6 +127,7 @@ impl Default for InstrumentConfig {
             detune: None,
             mixer: None,
             preset_ref: None,
+            choir_vowels: None,
             voice: None,
             voice_id: None,
             voice_cue: None,
@@ -318,6 +322,8 @@ pub(crate) struct EditorOrigin {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) pitch_target: Option<String>,
     pub(crate) generated: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub choir_vowel: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -498,7 +504,10 @@ impl CompileCtx {
         }
     }
 
-    fn emit(&mut self, kind: EventKind) -> Result<(), String> {
+    fn emit(&mut self, mut kind: EventKind) -> Result<(), String> {
+        if let EventKind::Note { instrument, .. } = &mut kind {
+            instrument.choir_vowels = None;
+        }
         if self.events.len() >= MAX_SCORE_EVENTS {
             return Err("Songwalker event count exceeds the finite score budget".into());
         }
@@ -997,10 +1006,46 @@ fn chip_settings(ctx: &CompileCtx, argument: &Expr) -> Result<crate::chip::ChipS
     Ok(settings)
 }
 
+fn choir_instrument(argument: &Expr) -> Result<InstrumentConfig, String> {
+    let Expr::ObjectLit(entries) = argument else {
+        return Err("Choir expects an object that maps vowels to quoted preset names".into());
+    };
+    if !(1..=32).contains(&entries.len()) {
+        return Err("Choir needs 1 to 32 vowel names or aliases".into());
+    }
+
+    let mut vowels = BTreeMap::new();
+    for (name, value) in entries {
+        if !(1..=24).contains(&name.len()) || !name.bytes().all(|c| c.is_ascii_alphabetic()) {
+            return Err(format!("Choir vowel '{name}' must use 1 to 24 letters"));
+        }
+        let Expr::StringLit(preset) = value else {
+            return Err(format!("Choir vowel '{name}' needs a quoted Library/Preset name"));
+        };
+        if preset.len() > 256 || !preset.split_once('/').is_some_and(|(library, name)| {
+            !library.trim().is_empty() && !name.trim().is_empty() && preset.trim() == preset
+        }) || preset.chars().any(char::is_control) {
+            return Err(format!("Choir vowel '{name}' needs a valid Library/Preset name"));
+        }
+        if vowels.insert(name.to_ascii_lowercase(), preset.clone()).is_some() {
+            return Err(format!("Duplicate Choir vowel '{name}'"));
+        }
+    }
+    let default = vowels.get("ah").ok_or("Choir needs an ah preset for unlabelled notes")?;
+    Ok(InstrumentConfig {
+        preset_ref: Some(default.clone()),
+        choir_vowels: Some(vowels),
+        ..Default::default()
+    })
+}
+
 fn evaluate_instrument_expr(ctx: &CompileCtx, expr: &Expr) -> Result<InstrumentConfig, String> {
     match expr {
         Expr::FunctionCall { function, args } if function == "Oscillator" && args.len() <= 1 => {
             oscillator(ctx, args.first())
+        }
+        Expr::FunctionCall { function, args } if function == "Choir" && args.len() == 1 => {
+            choir_instrument(&args[0])
         }
         Expr::FunctionCall { function, args } if function == "Voice" && args.len() <= 1 => {
             Ok(InstrumentConfig {
@@ -1173,11 +1218,25 @@ fn compile_track_statement(ctx: &mut CompileCtx, stmt: &TrackStatement) -> Resul
     match stmt {
         TrackStatement::SpokenOrSung { text, pitch, velocity, audible_duration, step_duration, span_start, span_end } => {
             let mut instrument = ctx.current_instrument.config.clone();
-            if instrument.voice.is_none() {
-                return Err(format!("Quoted voice text at byte {span_start} needs a Voice instrument"));
-            }
-            let cue = VocalCue { text: text.clone(), pitched: pitch.is_some(), call: 0 };
-            cue.validate()?;
+            let choir_vowel = if let Some(vowels) = instrument.choir_vowels.take() {
+                if pitch.is_none() {
+                    return Err(format!("Choir cue '{text}' at byte {span_start} needs ^pitch"));
+                }
+                let key = text.trim().to_ascii_lowercase();
+                instrument.preset_ref = Some(vowels.get(&key).cloned().ok_or_else(|| {
+                    let choices = vowels.keys().cloned().collect::<Vec<_>>().join(", ");
+                    format!("Unknown Choir vowel '{text}' at byte {span_start}. Choose {choices}")
+                })?);
+                Some(text.trim().to_owned())
+            } else {
+                if instrument.voice.is_none() {
+                    return Err(format!("Quoted voice text at byte {span_start} needs a Voice or Choir instrument"));
+                }
+                let cue = VocalCue { text: text.clone(), pitched: pitch.is_some(), call: 0 };
+                cue.validate()?;
+                instrument.voice_cue = Some(cue);
+                None
+            };
             let written = pitch.as_ref().map(|expr| require_pitch(ctx, expr)).transpose()?;
             let rendered = if let Some(note) = written {
                 midi_pitch(checked_pitch(note + ctx.pitch.offset())?)
@@ -1186,13 +1245,13 @@ fn compile_track_statement(ctx: &mut CompileCtx, stmt: &TrackStatement) -> Resul
             let step = ctx.resolve_step(step_duration);
             valid_duration(gate)?;
             valid_duration(step)?;
-            instrument.voice_cue = Some(cue);
             ctx.emit(EventKind::Note {
                 pitch: rendered, velocity: velocity.unwrap_or(100.0), gate, instrument,
                 source_start: *span_start, source_end: *span_end, state: None,
             })?;
             if let Some(event) = ctx.events.last_mut() {
                 event.origin.step = Some(step);
+                event.origin.choir_vowel = choir_vowel;
             }
             ctx.cursor += step;
             Ok(())

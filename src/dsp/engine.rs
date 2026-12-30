@@ -1659,6 +1659,62 @@ mod tests {
     }
 
     #[test]
+    fn choir_vowels_are_independent_and_survive_seeking() {
+        use crate::dsp::sampler::{LoadedZone, SampleBuffer, Sampler};
+
+        let source = r#"
+const choir = Choir({ah: 'Choir/Ah', ooh: 'Choir/Ooh', oo: 'Choir/Ooh'});
+song.endMode = 'gate';
+part()
+track part() {
+    track.instrument = choir;
+    "AH"^A4*100@2 1
+    "Oo"^A4*60@2 1
+    A4@1 1
+}
+"#;
+        let program = crate::parse(source).unwrap();
+        let compiled = crate::compiler::compile_for_editor(&program).unwrap();
+        let notes = compiled.score.events.iter().zip(&compiled.origins).filter_map(|(event, origin)| {
+            let EventKind::Note { instrument, velocity, .. } = &event.kind else { return None };
+            Some((instrument.preset_ref.as_deref().unwrap(), origin.choir_vowel.as_deref(), *velocity))
+        }).collect::<Vec<_>>();
+        assert_eq!(notes, [("Choir/Ah", Some("AH"), 100.0), ("Choir/Ooh", Some("Oo"), 60.0), ("Choir/Ah", None, 100.0)]);
+        assert_eq!(crate::package::preset_names(&compiled.score), ["Choir/Ah", "Choir/Ooh"]);
+
+        let rate = 8_000;
+        let mut engine = AudioEngine::new(f64::from(rate));
+        for (preset, value) in [("Choir/Ah", 0.25), ("Choir/Ooh", -0.25)] {
+            let zone = LoadedZone {
+                key_range_low: 0, key_range_high: 127, root_note: 69,
+                fine_tune_cents: 0.0, fixed_pitch: false, sample_rate: rate,
+                loop_start: Some(200), loop_end: Some(600),
+                buffer: SampleBuffer::new(vec![value; 800], rate),
+            };
+            engine.register_preset(preset.into(), Sampler::new(vec![zone], false));
+        }
+        let uninterrupted = engine.render(&compiled.score);
+        let before_second_note = uninterrupted[2_000];
+        let overlap = uninterrupted[6_000];
+        assert!(before_second_note > overlap && overlap > 0.0);
+        let mut cursor = engine.render_cursor(&compiled.score);
+        cursor.seek(6_000);
+        let mut window = [0.0; 256];
+        assert_eq!(cursor.render_into(&mut window), window.len());
+        assert_eq!(window, uninterrupted[6_000..6_256]);
+    }
+
+    #[test]
+    fn choir_cues_report_unknown_vowels_and_missing_pitch() {
+        for (cue, expected) in [("\"Hm\"^A4@1 1", "Choose ah, ooh"), ("\"Ah\"@1 1", "needs ^pitch")] {
+            let source = format!("const choir = Choir({{ah: 'Bank/Ah', ooh: 'Bank/Ooh'}});\npart()\ntrack part() {{ track.instrument = choir; {cue} }}");
+            let program = crate::parse(&source).unwrap();
+            let error = crate::compiler::compile(&program).unwrap_err();
+            assert!(error.contains(expected), "{error}");
+        }
+    }
+
+    #[test]
     fn note_to_freq_a4() {
         let f = note_to_frequency("A4").unwrap();
         assert!((f - 440.0).abs() < 0.01, "A4 should be 440Hz, got {f}");
