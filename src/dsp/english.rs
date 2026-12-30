@@ -56,6 +56,9 @@ pub(super) struct Phone {
     pub voiced: f64,
     pub noise: f64,
     pub vowel: bool,
+    pub vowel_glide: bool,
+    pub stressed: bool,
+    pub burst: bool,
     pub silence: bool,
 }
 
@@ -66,6 +69,9 @@ fn vowel(f1: f64, f2: f64, f3: f64, stress: bool) -> Phone {
         voiced: 1.0,
         noise: 0.02,
         vowel: true,
+        vowel_glide: false,
+        stressed: stress,
+        burst: false,
         silence: false,
     }
 }
@@ -77,7 +83,17 @@ fn consonant(f1: f64, f2: f64, f3: f64, seconds: f64, voiced: f64, noise: f64) -
         voiced,
         noise,
         vowel: false,
+        vowel_glide: false,
+        stressed: false,
+        burst: false,
         silence: false,
+    }
+}
+
+fn burst(f1: f64, f2: f64, f3: f64, seconds: f64, voiced: f64, noise: f64) -> Phone {
+    Phone {
+        burst: true,
+        ..consonant(f1, f2, f3, seconds, voiced, noise)
     }
 }
 
@@ -90,7 +106,8 @@ fn gap(seconds: f64) -> Phone {
 
 fn phoneme(code: &str, output: &mut Vec<Phone>) {
     let stress = code.ends_with('1') || code.ends_with('2');
-    let phone = match code.trim_end_matches(['0', '1', '2']) {
+    let phoneme = code.trim_end_matches(['0', '1', '2']);
+    let phone = match phoneme {
         "AA" => vowel(730., 1090., 2440., stress),
         "AE" => vowel(660., 1720., 2410., stress),
         "AH" => vowel(530., 1370., 2430., stress),
@@ -102,20 +119,18 @@ fn phoneme(code: &str, output: &mut Vec<Phone>) {
         "UH" => vowel(440., 1020., 2240., stress),
         "UW" => vowel(300., 870., 2240., stress),
         "AW" | "AY" | "EY" | "OW" | "OY" => {
-            let first = match code.as_bytes()[0] {
-                b'A' => vowel(700., 1430., 2450., stress),
-                b'E' => vowel(510., 2020., 2610., stress),
-                _ => vowel(550., 950., 2420., stress),
+            let (first, second) = match phoneme {
+                "AW" => ([710., 1300., 2450.], [330., 900., 2250.]),
+                "AY" => ([690., 1400., 2500.], [320., 2150., 2720.]),
+                "EY" => ([495., 1920., 2610.], [310., 2290., 2870.]),
+                "OW" => ([485., 910., 2480.], [310., 800., 2260.]),
+                _ => ([550., 850., 2440.], [340., 2110., 2730.]),
             };
-            output.push(first);
-            let second = if matches!(code.as_bytes()[1], b'W') {
-                vowel(325., 1000., 2280., false)
-            } else {
-                vowel(335., 2190., 2780., false)
-            };
+            output.push(vowel(first[0], first[1], first[2], stress));
             output.push(Phone {
-                seconds: 0.057,
-                ..second
+                seconds: 0.064,
+                vowel_glide: true,
+                ..vowel(second[0], second[1], second[2], false)
             });
             return;
         }
@@ -128,8 +143,19 @@ fn phoneme(code: &str, output: &mut Vec<Phone>) {
         "Y" => consonant(300., 2350., 3030., 0.057, 0.67, 0.0),
         "S" => consonant(600., 3650., 5350., 0.08, 0.0, 0.76),
         "Z" => consonant(440., 3450., 4870., 0.07, 0.24, 0.63),
-        "SH" | "CH" => consonant(540., 2200., 3370., 0.084, 0.0, 0.85),
-        "ZH" | "JH" => consonant(570., 2050., 3100., 0.076, 0.34, 0.65),
+        "SH" => consonant(540., 2200., 3370., 0.084, 0.0, 0.85),
+        "ZH" => consonant(570., 2050., 3100., 0.076, 0.34, 0.65),
+        "CH" | "JH" => {
+            output.push(gap(0.022));
+            burst(
+                530.,
+                2200.,
+                3660.,
+                0.090,
+                if phoneme == "JH" { 0.26 } else { 0.0 },
+                0.85,
+            )
+        }
         "F" => consonant(500., 1550., 3620., 0.078, 0.0, 0.48),
         "V" => consonant(430., 1650., 3600., 0.066, 0.37, 0.42),
         "TH" => consonant(570., 1900., 3950., 0.075, 0.0, 0.52),
@@ -137,10 +163,10 @@ fn phoneme(code: &str, output: &mut Vec<Phone>) {
         "HH" => consonant(625., 1450., 2560., 0.066, 0.0, 0.32),
         "T" | "D" => {
             output.push(gap(0.021));
-            consonant(
+            burst(
                 470.,
                 2070.,
-                4370.,
+                4930.,
                 0.035,
                 if code == "D" { 0.28 } else { 0.0 },
                 0.78,
@@ -148,10 +174,10 @@ fn phoneme(code: &str, output: &mut Vec<Phone>) {
         }
         "P" | "B" => {
             output.push(gap(0.017));
-            consonant(
+            burst(
                 370.,
                 1010.,
-                2850.,
+                3210.,
                 0.036,
                 if code == "B" { 0.28 } else { 0.0 },
                 0.64,
@@ -159,10 +185,10 @@ fn phoneme(code: &str, output: &mut Vec<Phone>) {
         }
         "K" | "G" => {
             output.push(gap(0.021));
-            consonant(
+            burst(
                 510.,
                 1760.,
-                2810.,
+                3040.,
                 0.048,
                 if code == "G" { 0.31 } else { 0.0 },
                 0.69,
