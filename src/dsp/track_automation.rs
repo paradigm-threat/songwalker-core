@@ -50,17 +50,9 @@ impl TrackAutomation {
         let beat = frame as f64 / self.frames_per_beat - self.start;
         let mut values = TrackValues::default();
         for curve in &self.curves {
-            let next = curve.points.partition_point(|point| point[0] <= beat);
-            let value = match next {
-                0 => continue,
-                index if index == curve.points.len() => curve.points[index - 1][1],
-                index => {
-                    let [start, first] = curve.points[index - 1];
-                    let [end, last] = curve.points[index];
-                    first + (last - first) * (beat - start) / (end - start)
-                }
-            };
-            values.set(curve.parameter, value);
+            if let Some(value) = curve.value_at(beat) {
+                values.set(curve.parameter, value);
+            }
         }
         values
     }

@@ -12,6 +12,7 @@ pub mod libraries;
 pub mod package;
 pub mod parser;
 pub mod preset;
+pub mod qa;
 pub mod vocal;
 pub mod realtime;
 pub mod token;
@@ -166,9 +167,46 @@ impl SongDocument {
         SongStream::from_score(&score, &self.presets, sample_rate, presets_json, &[])
     }
 
+    pub fn quality_score(&self, rules_json: &str) -> Result<String, JsValue> {
+        let rules: Vec<qa::HarmonyRule> = serde_json::from_str(rules_json)
+            .map_err(|error| JsValue::from_str(&error.to_string()))?;
+        let report = qa::analyze_score(&self.output.score, &rules)
+            .map_err(|error| JsValue::from_str(&error))?;
+        serde_json::to_string(&report).map_err(|error| JsValue::from_str(&error.to_string()))
+    }
+
+    pub fn quality_export(&self, bytes: &[u8], seconds: u32) -> Result<String, JsValue> {
+        let report = qa::analyze_wav(std::io::Cursor::new(bytes), Some(&self.output.score), Some(seconds.clamp(1, 90)))
+            .map_err(|error| JsValue::from_str(&error))?;
+        serde_json::to_string(&report).map_err(|error| JsValue::from_str(&error.to_string()))
+    }
+
+    /// Analyze the full authored mix with the same cursor used for playback.
+    pub fn quality_render(&self, sample_rate: u32, presets_json: &str, seconds: u32) -> Result<String, JsValue> {
+        let mut stream = self.stream(sample_rate, presets_json)?;
+        let frames = stream.frames.min(sample_rate as usize * seconds.clamp(1, 90) as usize);
+        let mut scanner = qa::AudioScanner::new(sample_rate, 2, qa::Encoding::Pcm, Some(&self.output.score))
+            .map_err(|error| JsValue::from_str(&error))?;
+        while stream.position() < frames {
+            let samples = stream.next_stereo((frames - stream.position()).min(4096));
+            if samples.is_empty() { break; }
+            scanner.add(&samples).map_err(|error| JsValue::from_str(&error))?;
+        }
+        let mut report = scanner.finish().map_err(|error| JsValue::from_str(&error))?;
+        report.coverage.truncated |= frames < stream.frames;
+        serde_json::to_string(&report).map_err(|error| JsValue::from_str(&error.to_string()))
+    }
     pub fn stream(&self, sample_rate: u32, presets_json: &str) -> Result<SongStream, JsValue> {
         SongStream::from_score(&self.output.score, &self.presets, sample_rate, presets_json, &self.output.origins)
     }
+}
+
+/// Measure local PCM WAV data at its encoded sample rate.
+#[wasm_bindgen]
+pub fn quality_wav(bytes: &[u8], seconds: u32) -> Result<String, JsValue> {
+    let report = qa::analyze_wav(std::io::Cursor::new(bytes), None, Some(seconds.clamp(1, 90)))
+        .map_err(|error| JsValue::from_str(&error))?;
+    serde_json::to_string(&report).map_err(|error| JsValue::from_str(&error.to_string()))
 }
 
 /// Return the validated score and its editable source locations.
