@@ -6,6 +6,8 @@ const RATE: usize = 22_050;
 pub(crate) struct PitchFrame {
     pub at: f64,
     pub hz: f32,
+    #[serde(default, rename = "referenceHz")]
+    pub reference_hz: Option<f32>,
 }
 use serde::Deserialize;
 
@@ -20,6 +22,8 @@ pub(crate) struct Config {
     pub slide_ms: f32,
     #[serde(default)]
     pub overlap_slide: bool,
+    #[serde(default)]
+    pub follow_source_clock: bool,
     pub restart_on_note: bool,
     pub loop_source: bool,
     pub correction: f32,
@@ -212,7 +216,8 @@ impl Engine {
             || contour.is_empty()
             || contour
                 .iter()
-                .any(|point| !point.at.is_finite() || !point.hz.is_finite() || point.hz < 0.0)
+                .any(|point| !point.at.is_finite() || !point.hz.is_finite() || point.hz < 0.0
+                    || point.reference_hz.is_some_and(|hz| !hz.is_finite() || hz <= 0.0))
             || contour.windows(2).any(|pair| pair[0].at >= pair[1].at)
         {
             return Err("Phrase settings or pitch data are invalid.".into());
@@ -222,6 +227,7 @@ impl Engine {
             .iter()
             .enumerate()
             .map(|(index, point)| {
+                if let Some(reference) = point.reference_hz { return reference; }
                 let neighborhood =
                     &contour[index.saturating_sub(5)..(index + 6).min(contour.len())];
                 let (sum, count) = neighborhood
@@ -349,6 +355,12 @@ impl Engine {
         child
     }
 
+    pub(crate) fn align_source_clock(&mut self, seconds: f64) {
+        if self.config.follow_source_clock {
+            self.set_source_time(seconds * f64::from(self.config.speed));
+        }
+    }
+
     pub(crate) fn sounding(&self) -> bool {
         !self.held.is_empty() || self.voices.iter().any(|voice| voice.gain > 0.0)
     }
@@ -358,6 +370,16 @@ impl Engine {
 
     pub(crate) fn tail_seconds(&self) -> f64 {
         f64::from(self.config.release_ms) / 1000.0
+    }
+
+    pub(crate) fn set_source_time(&mut self, seconds: f64) {
+        let position = (seconds * RATE as f64).clamp(0.0, self.samples.len() as f64);
+        if !position.is_finite() || (self.position - position).abs() < 2.0 { return; }
+        self.position = position;
+        for voice in &mut self.voices {
+            voice.clock = 0;
+            voice.grains.iter_mut().for_each(|grain| grain.age = GRAIN);
+        }
     }
 
     pub(crate) fn render(&mut self, output: &mut [f32]) {
@@ -443,11 +465,12 @@ mod tests {
             (0..RATE)
                 .map(|i| (i as f32 * 440.0 * std::f32::consts::TAU / RATE as f32).sin())
                 .collect(),
-            vec![PitchFrame { at: 0.0, hz: 440.0 }],
+            vec![PitchFrame { at: 0.0, hz: 440.0, reference_hz: None }],
             Config {
                 polyphony,
                 slide_ms: 25.0,
                 overlap_slide: false,
+                follow_source_clock: false,
                 restart_on_note,
                 loop_source: false,
                 correction: 1.0,

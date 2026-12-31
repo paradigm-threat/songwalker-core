@@ -1527,7 +1527,7 @@ impl AudioEngine {
             Some(super::peak_limiter::PeakLimiter::new(self.sample_rate, ceiling))
         });
         let phrases = PhraseSchedule::new(&scheduled, &self.preset_registry, placements,
-            60.0 * self.sample_rate / bpm);
+            60.0 * self.sample_rate / bpm, self.sample_rate);
         RenderCursor {
             peak_limiter,
             phrases,

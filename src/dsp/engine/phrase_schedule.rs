@@ -42,11 +42,13 @@ struct Plan {
     events: Vec<Event>,
     lanes: Vec<LaneSpec>,
     presets: Vec<Arc<RegisteredPreset>>,
+    sample_rate: f64,
 }
 
 #[derive(Clone, Debug)]
 struct Lane {
     engine: Engine,
+    started_at: usize,
     notes: Vec<(u8, usize)>,
     route: VoiceRoute,
     gain: f64,
@@ -97,8 +99,9 @@ impl PhraseSchedule {
         registry: &HashMap<String, Arc<RegisteredPreset>>,
         placements: &[EditorPlacement],
         samples_per_beat: f64,
+        sample_rate: f64,
     ) -> Self {
-        let mut plan = Plan::default();
+        let mut plan = Plan { sample_rate, ..Default::default() };
         let mut ids = HashMap::new();
         let mut preset_ids = HashMap::new();
         let mut used = HashSet::new();
@@ -157,7 +160,7 @@ impl PhraseSchedule {
                             let RegisteredPreset::Phrase(source) = self.plan.presets[spec.preset].as_ref() else { unreachable!() };
                             source.clone()
                         });
-                    self.lanes[event.lane] = Some(Lane { engine, notes: Vec::new(), route: VoiceRoute::default(), gain: 0.0 });
+                    self.lanes[event.lane] = Some(Lane { engine, started_at: event.frame, notes: Vec::new(), route: VoiceRoute::default(), gain: 0.0 });
                 }
                 Action::Stop(pitch) => {
                     let Some(lane) = self.lanes[event.lane].as_mut() else { continue };
@@ -169,6 +172,7 @@ impl PhraseSchedule {
                 Action::Start { pitch, velocity, release, route, gain } => {
                     let Some(lane) = self.lanes[event.lane].as_mut() else { continue };
                     if !self.active.contains(&event.lane) { self.active.push(event.lane); }
+                    lane.engine.align_source_clock((event.frame - lane.started_at) as f64 / self.plan.sample_rate);
                     lane.engine.slide_from_overlap(lane.notes.last().map(|&(_, end)| end.saturating_sub(at)));
                     lane.notes.push((pitch, release));
                     lane.engine.note_on(pitch, velocity);
@@ -216,8 +220,8 @@ mod tests {
 
     #[test]
     fn repeated_parallel_calls_copy_root_position_and_advance_independently() {
-        let mut source = Engine::new(vec![0.3; 22_050], vec![PitchFrame { at: 0.0, hz: 440.0 }], Config {
-            polyphony: 1, slide_ms: 25.0, overlap_slide: false, restart_on_note: false, loop_source: false,
+        let mut source = Engine::new(vec![0.3; 22_050], vec![PitchFrame { at: 0.0, hz: 440.0, reference_hz: None }], Config {
+            polyphony: 1, slide_ms: 25.0, overlap_slide: false, follow_source_clock: false, restart_on_note: false, loop_source: false,
             correction: 1.0, expression: 1.0, tuning: 440.0, unvoiced_gain: 1.0, speed: 1.0,
             attack_ms: 0.0, release_ms: 0.0, velocity_response: 0.0,
         }).unwrap();
@@ -235,6 +239,7 @@ mod tests {
             lanes: vec![LaneSpec { parent: None, preset: 0 }, LaneSpec { parent: Some(0), preset: 0 },
                 LaneSpec { parent: Some(0), preset: 0 }, LaneSpec { parent: Some(0), preset: 0 }],
             presets: vec![Arc::new(RegisteredPreset::Phrase(source))],
+            sample_rate: 22_050.0,
         };
         let mut schedule = PhraseSchedule { plan: Arc::new(plan), lanes: vec![None; 4], ..Default::default() };
         for frame in 0..=256 {
