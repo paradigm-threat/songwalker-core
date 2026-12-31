@@ -883,12 +883,72 @@ pub fn render_note_stream(
     Ok(SongStream { cursor, bpm, tuning_hz: tuning_pitch, frames })
 }
 
-/// One live built-in oscillator voice for real-time MIDI audition.
+/// One held MIDI note, including all of its prepared preset layers.
 #[wasm_bindgen]
 pub struct MidiVoice {
-    voice: dsp::voice::Voice,
+    voices: Vec<dsp::composite::CompositeVoice>,
     filter: dsp::track_automation::VoiceFilter,
     values: dsp::track_automation::TrackValues,
+}
+
+/// Loaded once per instrument selection. Individual notes share its sample buffers.
+#[wasm_bindgen]
+pub struct MidiPreset(dsp::engine::RegisteredPreset);
+
+#[wasm_bindgen]
+impl MidiPreset {
+    #[wasm_bindgen(constructor)]
+    pub fn new(name: &str, presets: &str) -> Result<MidiPreset, JsValue> {
+        let presets: Vec<WasmLoadedPreset> = serde_json::from_str(presets)
+            .map_err(|error| JsValue::from_str(&error.to_string()))?;
+        let preset = presets.iter().find(|preset| preset.name == name)
+            .ok_or_else(|| JsValue::from_str("The MIDI preview preset was not prepared"))?;
+        build_preset(preset).map(MidiPreset).map_err(|error| JsValue::from_str(&error))
+    }
+
+    pub fn start(&self, pitch: &str, velocity: f64, tuning_hz: f64, rate: u32,
+                 instrument: &str) -> Result<MidiVoice, JsValue> {
+        validate_sample_rate(rate)?;
+        let config = MidiVoice::config(instrument)?;
+        let key = dsp::engine::note_to_midi(pitch).and_then(|note| u8::try_from(note).ok())
+            .filter(|&note| note < 128)
+            .ok_or_else(|| JsValue::from_str("Invalid MIDI preview pitch"))?;
+        MidiVoice::frequency(pitch, tuning_hz)?;
+        let velocity = (velocity / 127.0).clamp(0.0, 1.0);
+        let rate = f64::from(rate);
+        let voices = match &self.0 {
+            dsp::engine::RegisteredPreset::Sampler(sampler) =>
+                sampler.start_voice(key, velocity, tuning_hz, rate)
+                    .map(dsp::composite::CompositeVoice::Sampler).into_iter().collect(),
+            dsp::engine::RegisteredPreset::Composite(preset) =>
+                preset.trigger_note(key, velocity, tuning_hz, rate),
+        };
+        Ok(MidiVoice::with_voices(voices, &config, rate))
+    }
+}
+
+impl MidiVoice {
+    fn config(instrument: &str) -> Result<compiler::InstrumentConfig, JsValue> {
+        let config = serde_json::from_str(instrument)
+            .map_err(|error| JsValue::from_str(&error.to_string()))?;
+        package::validate_instrument(&config).map_err(|error| JsValue::from_str(&error))?;
+        Ok(config)
+    }
+
+    fn frequency(pitch: &str, tuning_hz: f64) -> Result<f64, JsValue> {
+        dsp::engine::note_to_frequency_with_tuning(pitch, tuning_hz)
+            .filter(|frequency| frequency.is_finite() && *frequency > 0.0)
+            .ok_or_else(|| JsValue::from_str("Invalid MIDI preview pitch"))
+    }
+
+    fn with_voices(voices: Vec<dsp::composite::CompositeVoice>, config: &compiler::InstrumentConfig,
+                   rate: f64) -> Self {
+        Self {
+            voices,
+            filter: dsp::track_automation::VoiceFilter::new(rate, config),
+            values: Default::default(),
+        }
+    }
 }
 
 #[wasm_bindgen]
@@ -896,23 +956,18 @@ impl MidiVoice {
     #[wasm_bindgen(constructor)]
     pub fn new(pitch: &str, velocity: f64, tuning_hz: f64, rate: u32, instrument: &str) -> Result<MidiVoice, JsValue> {
         validate_sample_rate(rate)?;
-        let instrument: compiler::InstrumentConfig = serde_json::from_str(instrument)
-            .map_err(|error| JsValue::from_str(&error.to_string()))?;
-        package::validate_instrument(&instrument).map_err(|error| JsValue::from_str(&error))?;
-        let frequency = dsp::engine::note_to_frequency_with_tuning(pitch, tuning_hz)
-            .filter(|frequency| frequency.is_finite() && *frequency > 0.0)
-            .ok_or_else(|| JsValue::from_str("Invalid MIDI preview pitch"))?;
-        let mut voice = dsp::voice::Voice::with_config(f64::from(rate), &instrument);
+        let config = Self::config(instrument)?;
+        let frequency = Self::frequency(pitch, tuning_hz)?;
+        let rate = f64::from(rate);
+        let mut voice = dsp::voice::Voice::with_config(rate, &config);
         voice.note_on(frequency, (velocity / 127.0).clamp(0.0, 1.0));
-        Ok(Self {
-            voice,
-            filter: dsp::track_automation::VoiceFilter::new(f64::from(rate), &instrument),
-            values: Default::default(),
-        })
+        Ok(Self::with_voices(vec![dsp::composite::CompositeVoice::Oscillator(voice)], &config, rate))
     }
 
     pub fn release(&mut self) {
-        self.voice.note_off();
+        for voice in &mut self.voices {
+            voice.note_off();
+        }
         self.filter.release();
     }
 
@@ -932,14 +987,14 @@ impl MidiVoice {
 
     pub fn render(&mut self, frames: usize) -> Vec<f32> {
         (0..frames.min(4096)).map(|_| {
-            let dry = self.voice.next_sample_bent(self.values.bend * 100.0);
+            let dry = self.voices.iter_mut().map(|voice| voice.next_sample_bent(self.values.bend)).sum();
             (self.filter.apply((dry, dry), self.values).0 * self.values.gain()) as f32
         }).collect()
     }
 
     #[wasm_bindgen(getter)]
     pub fn finished(&self) -> bool {
-        self.voice.is_finished()
+        self.voices.iter().all(dsp::composite::CompositeVoice::is_finished)
     }
 }
 
