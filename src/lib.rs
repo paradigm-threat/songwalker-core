@@ -111,6 +111,14 @@ impl SongDocument {
         Ok(Self { source: source.to_owned(), program, output, presets })
     }
 
+    /// Prepare the same source for a track audition that bypasses song.solo.
+    pub fn without_instrument_solo(&self) -> Result<SongDocument, JsValue> {
+        let output = compiler::compile_without_instrument_solo(&self.program)
+            .map_err(|error| JsValue::from_str(&error))?;
+        let presets = package::preset_names(&output.score);
+        Ok(Self { source: self.source.clone(), program: self.program.clone(), output, presets })
+    }
+
     pub fn inspection(&self) -> Result<JsValue, JsValue> {
         #[derive(serde::Serialize)]
         struct Inspection<'a> {
@@ -199,6 +207,27 @@ impl SongDocument {
     }
     pub fn stream(&self, sample_rate: u32, presets_json: &str) -> Result<SongStream, JsValue> {
         SongStream::from_score(&self.output.score, &self.presets, sample_rate, presets_json, &self.output.origins)
+    }
+
+    /// End the schedule at the call boundary and let the same renderer finish its tails.
+    pub fn stream_with_tail(&self, sample_rate: u32, presets_json: &str, end_beat: f64) -> Result<SongStream, JsValue> {
+        use compiler::{EndMode, EventKind, EventList};
+        if !end_beat.is_finite() || end_beat <= 0.0 {
+            return Err(JsValue::from_str("Choose a track call with a playable range."));
+        }
+        let count = self.output.score.events.partition_point(|event| event.time < end_beat);
+        let mut score = EventList {
+            total_beats: end_beat,
+            end_mode: EndMode::Tail,
+            events: self.output.score.events[..count].to_vec(),
+        };
+        for event in &mut score.events {
+            if let EventKind::Note { gate, .. } = &mut event.kind {
+                *gate = gate.min(end_beat - event.time);
+            }
+        }
+        let presets = package::preset_names(&score);
+        SongStream::from_score(&score, &presets, sample_rate, presets_json, &self.output.origins[..count])
     }
 }
 
@@ -402,35 +431,8 @@ enum WasmLoadedChild {
         split_points: Option<Vec<u8>>,
     },
     Oscillator {
-        waveform: String,
-        #[serde(default)]
-        partials: Option<Vec<f64>>,
-        #[serde(default)]
-        brightness: Option<f64>,
-        #[serde(default)]
-        lowpass: Option<f64>,
-        #[serde(default)]
-        highpass: Option<f64>,
-        #[serde(default)]
-        tremolo_rate: Option<f64>,
-        #[serde(default)]
-        tremolo_depth: Option<f64>,
-        #[serde(default)]
-        vibrato_depth: Option<f64>,
-        #[serde(default)]
-        filter_motion: Option<f64>,
-        #[serde(default)]
-        mixer: Option<f64>,
-        #[serde(default)]
-        detune: Option<f64>,
-        #[serde(default)]
-        attack: Option<f64>,
-        #[serde(default)]
-        decay: Option<f64>,
-        #[serde(default)]
-        sustain: Option<f64>,
-        #[serde(default)]
-        release: Option<f64>,
+        #[serde(flatten)]
+        config: compiler::InstrumentConfig,
     },
 }
 
@@ -460,6 +462,8 @@ struct WasmLoadedPreset {
     mix_levels: Option<Vec<f64>>,
     #[serde(default, rename = "splitPoints")]
     split_points: Option<Vec<u8>>,
+    #[serde(default)]
+    audition_effects: Vec<compiler::Effect>,
 }
 
 /// Build a sampler from zones.
@@ -496,40 +500,10 @@ fn build_composite_child(child: &WasmLoadedChild) -> Result<dsp::composite::Comp
                 mode, children, mix_levels.clone(), split_points.clone(),
             )?))
         }
-        WasmLoadedChild::Oscillator {
-            waveform,
-            partials,
-            brightness,
-            lowpass,
-            highpass,
-            tremolo_rate,
-            tremolo_depth,
-            vibrato_depth,
-            filter_motion,
-            mixer,
-            detune,
-            attack,
-            decay,
-            sustain,
-            release,
-        } => dsp::composite::CompositeChild::Oscillator(compiler::InstrumentConfig {
-            waveform: waveform.clone(),
-            partials: partials.clone(),
-            brightness: *brightness,
-            lowpass: *lowpass,
-            highpass: *highpass,
-            tremolo_rate: *tremolo_rate,
-            tremolo_depth: *tremolo_depth,
-            vibrato_depth: *vibrato_depth,
-            filter_motion: *filter_motion,
-            mixer: *mixer,
-            detune: *detune,
-            attack: *attack,
-            decay: *decay,
-            sustain: *sustain,
-            release: *release,
-            ..Default::default()
-        }),
+        WasmLoadedChild::Oscillator { config } => {
+            package::validate_instrument(config)?;
+            dsp::composite::CompositeChild::Oscillator(config.clone())
+        }
     })
 }
 
@@ -889,11 +863,19 @@ pub struct MidiVoice {
     voices: Vec<dsp::composite::CompositeVoice>,
     filter: dsp::track_automation::VoiceFilter,
     values: dsp::track_automation::TrackValues,
+    cutoff: Option<f64>,
+    mod_depth: f64,
+    mod_wheel: f64,
+    glide: usize,
+    rate: f64,
+    effects: Option<dsp::engine::StreamEffects>,
+    tail: usize,
+    released: bool,
 }
 
 /// Loaded once per instrument selection. Individual notes share its sample buffers.
 #[wasm_bindgen]
-pub struct MidiPreset(dsp::engine::RegisteredPreset);
+pub struct MidiPreset(dsp::engine::RegisteredPreset, Vec<compiler::Effect>);
 
 #[wasm_bindgen]
 impl MidiPreset {
@@ -903,7 +885,13 @@ impl MidiPreset {
             .map_err(|error| JsValue::from_str(&error.to_string()))?;
         let preset = presets.iter().find(|preset| preset.name == name)
             .ok_or_else(|| JsValue::from_str("The MIDI preview preset was not prepared"))?;
-        build_preset(preset).map(MidiPreset).map_err(|error| JsValue::from_str(&error))
+        if !package::valid_effect_list(&preset.audition_effects)
+            || preset.audition_effects.iter().any(|effect| matches!(effect, compiler::Effect::Sidechain { .. }))
+        {
+            return Err(JsValue::from_str("Invalid audition effects"));
+        }
+        build_preset(preset).map(|sound| MidiPreset(sound, preset.audition_effects.clone()))
+            .map_err(|error| JsValue::from_str(&error))
     }
 
     pub fn start(&self, pitch: &str, velocity: f64, tuning_hz: f64, rate: u32,
@@ -923,7 +911,15 @@ impl MidiPreset {
             dsp::engine::RegisteredPreset::Composite(preset) =>
                 preset.trigger_note(key, velocity, tuning_hz, rate),
         };
-        Ok(MidiVoice::with_voices(voices, &config, rate))
+        let config = match &self.0 {
+            dsp::engine::RegisteredPreset::Composite(preset) => preset.solo_oscillator().unwrap_or(&config),
+            _ => &config,
+        };
+        let mut voice = MidiVoice::with_voices(voices, config, rate);
+        if !self.1.is_empty() {
+            voice.effects = Some(dsp::engine::StreamEffects::for_route(&self.1, rate));
+        }
+        Ok(voice)
     }
 }
 
@@ -947,6 +943,14 @@ impl MidiVoice {
             voices,
             filter: dsp::track_automation::VoiceFilter::new(rate, config),
             values: Default::default(),
+            cutoff: config.cutoff,
+            mod_depth: config.cutoff.map_or(0.0, |_| config.wheel_cutoff_amount()),
+            mod_wheel: 0.0,
+            glide: (config.glide.unwrap_or(0.0) * rate) as usize,
+            rate,
+            effects: None,
+            tail: 0,
+            released: false,
         }
     }
 }
@@ -964,14 +968,48 @@ impl MidiVoice {
         Ok(Self::with_voices(vec![dsp::composite::CompositeVoice::Oscillator(voice)], &config, rate))
     }
 
+    pub fn glide_to(&mut self, pitch: &str, tuning_hz: f64) -> Result<bool, JsValue> {
+        if self.released || self.glide == 0 { return Ok(false); }
+        let [dsp::composite::CompositeVoice::Oscillator(voice)] = self.voices.as_mut_slice() else {
+            return Ok(false);
+        };
+        voice.slide_to(Self::frequency(pitch, tuning_hz)?, self.glide);
+        Ok(true)
+    }
+
+    /// Reuse the single synth voice and keep delay/reverb running across a new attack.
+    pub fn restart_mono_note(&mut self, pitch: &str, velocity: f64, tuning_hz: f64) -> Result<bool, JsValue> {
+        if self.glide == 0 { return Ok(false); }
+        let [dsp::composite::CompositeVoice::Oscillator(voice)] = self.voices.as_mut_slice() else {
+            return Ok(false);
+        };
+        voice.note_on(Self::frequency(pitch, tuning_hz)?, (velocity / 127.0).clamp(0.0, 1.0));
+        self.filter.restart();
+        self.released = false;
+        self.tail = 0;
+        Ok(true)
+    }
+
     pub fn release(&mut self) {
+        self.released = true;
         for voice in &mut self.voices {
             voice.note_off();
         }
         self.filter.release();
+        if self.effects.is_some() {
+            self.tail = (self.rate * 3.0) as usize;
+        }
     }
 
     pub fn set_parameter(&mut self, name: &str, value: f64) {
+        if name == "modWheel" && (0.0..=1.0).contains(&value) {
+            self.mod_wheel = value;
+            for voice in &mut self.voices {
+                if let dsp::composite::CompositeVoice::Oscillator(oscillator) = voice {
+                    oscillator.set_mod_wheel(value);
+                }
+            }
+        }
         if let Some(parameter) = compiler::TrackParameter::parse(name).filter(|parameter| parameter.accepts(value)) {
             self.values.set(parameter, value);
         }
@@ -979,6 +1017,7 @@ impl MidiVoice {
 
     pub fn clear_parameter(&mut self, name: &str) {
         match name {
+            "modWheel" => self.set_parameter(name, 0.0),
             "cutoff" => self.values.cutoff = None,
             "resonance" => self.values.resonance = None,
             _ => {}
@@ -986,15 +1025,27 @@ impl MidiVoice {
     }
 
     pub fn render(&mut self, frames: usize) -> Vec<f32> {
+        let mut values = self.values;
+        if self.mod_depth > 0.0 {
+            values.cutoff = Some((values.cutoff.or(self.cutoff).unwrap_or(127.0)
+                + self.mod_wheel * self.mod_depth).min(127.0));
+        }
         (0..frames.min(4096)).map(|_| {
-            let dry = self.voices.iter_mut().map(|voice| voice.next_sample_bent(self.values.bend)).sum();
-            (self.filter.apply((dry, dry), self.values).0 * self.values.gain()) as f32
+            let dry = self.voices.iter_mut().map(|voice| voice.next_sample_bent(values.bend)).sum();
+            let signal = (self.filter.apply((dry, dry), values).0 * values.gain()) as f32;
+            if let Some(effects) = &mut self.effects {
+                if self.voices.iter().all(dsp::composite::CompositeVoice::is_finished) {
+                    self.tail = self.tail.saturating_sub(1);
+                }
+                let (left, right) = effects.process(signal, signal);
+                0.5 * (left + right)
+            } else { signal }
         }).collect()
     }
 
     #[wasm_bindgen(getter)]
     pub fn finished(&self) -> bool {
-        self.voices.iter().all(dsp::composite::CompositeVoice::is_finished)
+        self.tail == 0 && self.voices.iter().all(dsp::composite::CompositeVoice::is_finished)
     }
 }
 

@@ -61,7 +61,15 @@ impl CompositeInstrument {
         }
     }
 
-    /// Trigger a note and return all active voices for that note.
+    pub(crate) fn solo_oscillator(&self) -> Option<&InstrumentConfig> {
+        match self.children.as_slice() {
+            [CompositeChild::Oscillator(config)] if matches!(self.mode, CompositeMode::Layer)
+                && self.mix_levels.is_none() =>
+                    Some(config),
+            _ => None,
+        }
+    }
+
     pub fn release_seconds(&self) -> f64 {
         self.children.iter().map(|child| match child {
             CompositeChild::Oscillator(config) => config.release.unwrap_or(0.3),

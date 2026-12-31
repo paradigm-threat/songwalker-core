@@ -10,8 +10,13 @@ use crate::{
 
 pub const FORMAT: &str = "songwalker/score-v1";
 const FORMAT_WITH_VOICE: &str = "songwalker/score-v2";
+const FORMAT_WITH_ROUTING: &str = "songwalker/score-v3";
 
 fn format_for(score: &EventList) -> &'static str {
+    if score.events.iter().any(|event| matches!(event.kind,
+        EventKind::SignalBus { .. } | EventKind::EffectReturn { .. })) {
+        return FORMAT_WITH_ROUTING;
+    }
     if score.events.iter().any(|event| matches!(&event.kind,
         EventKind::Note { instrument, .. } if instrument.voice_cue.is_some() || instrument.chip.is_some())) {
         FORMAT_WITH_VOICE
@@ -211,9 +216,25 @@ pub(crate) fn score_timing_with_defaults(
     })
 }
 
+pub(crate) fn valid_bus_name(name: &str) -> bool {
+    (1..=32).contains(&name.len())
+        && name.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+}
+
+pub(crate) fn valid_effect_list(effects: &[compiler::Effect]) -> bool {
+    effects.len() <= compiler::MAX_EFFECTS_PER_ROUTE && effects.iter().all(|effect| match *effect {
+        compiler::Effect::Compressor(settings) => settings.valid(),
+        compiler::Effect::Sidechain { ref bus, settings } => valid_bus_name(bus) && settings.valid(),
+        compiler::Effect::Delay { seconds, feedback, mix } =>
+            (0.001..=2.0).contains(&seconds) && (0.0..=0.85).contains(&feedback) && (0.0..=1.0).contains(&mix),
+        compiler::Effect::Reverb { room_size, damping, mix } =>
+            [room_size, damping, mix].iter().all(|value| (0.0..=1.0).contains(value)),
+    })
+}
+
 pub(crate) const MAX_ADDITIVE_PARTIALS: usize = 16;
 
-pub(crate) fn validate_instrument(instrument: &InstrumentConfig) -> Result<(), String> {
+pub fn validate_instrument(instrument: &InstrumentConfig) -> Result<(), String> {
     if let Some(settings) = instrument.voice {
         settings.validate()?;
         if instrument.preset_ref.is_some() { return Err("Voice cannot use a sampler preset".into()); }
@@ -235,7 +256,7 @@ pub(crate) fn validate_instrument(instrument: &InstrumentConfig) -> Result<(), S
     }
     if !matches!(
         instrument.waveform.as_str(),
-        "sine" | "triangle" | "square" | "saw" | "sawtooth" | "additive"
+        "sine" | "triangle" | "square" | "saw" | "sawtooth" | "additive" | "silence"
     ) {
         return Err(format!("Unknown waveform '{}'", instrument.waveform));
     }
@@ -249,16 +270,24 @@ pub(crate) fn validate_instrument(instrument: &InstrumentConfig) -> Result<(), S
     } else if instrument.partials.is_some() || instrument.brightness.is_some() {
         return Err("Partials and brightness require an additive oscillator".into());
     }
-    if instrument.cutoff_envelope.is_some_and(|env| {
-        [env.attack, env.decay, env.release].iter().any(|n| !(0.0..=120.0).contains(n))
-            || !(0.0..=1.0).contains(&env.sustain)
-            || !(-1.0..=1.0).contains(&env.depth)
-    }) {
-        return Err("Invalid cutoff envelope settings".into());
+    for (name, envelope, max_depth) in [
+        ("cutoff", instrument.cutoff_envelope, 1.0),
+        ("pitch", instrument.pitch_envelope, 4800.0),
+    ] {
+        if envelope.is_some_and(|env| {
+            [env.attack, env.decay, env.release].iter().any(|n| !(0.0..=120.0).contains(n))
+                || !(0.0..=1.0).contains(&env.sustain)
+                || !(-max_depth..=max_depth).contains(&env.depth)
+        }) {
+            return Err(format!("Invalid {name} envelope settings"));
+        }
     }
     for (name, value, low, high) in [
         ("cutoff", instrument.cutoff, 0.0, 127.0),
         ("resonance", instrument.resonance, 0.0, 127.0),
+        ("glide", instrument.glide, 0.0, 2.0),
+        ("modWheelCutoff", instrument.mod_wheel_cutoff, 0.0, 127.0),
+        ("unisonDetune", instrument.unison_detune, 0.0, 50.0),
         ("attack", instrument.attack, 0.0, 120.0),
         ("decay", instrument.decay, 0.0, 120.0),
         ("release", instrument.release, 0.0, 120.0),
@@ -308,6 +337,21 @@ pub(crate) fn validate_score(score: &EventList) -> Result<(), String> {
     let mut last_release = 0.0f64;
     let mut vocal_text = 0;
     let mut routes = HashSet::new();
+    let buses: HashSet<_> = score.events.iter().filter_map(|event| match &event.kind {
+        EventKind::SignalBus { name } => Some(name.as_str()),
+        _ => None,
+    }).collect();
+    if buses.len() > 32 || buses.iter().any(|name| !valid_bus_name(name)) {
+        return Err("Invalid signal bus or too many buses".into());
+    }
+    let mut declared_buses = HashSet::new();
+    let mut returns = 0;
+    let check_chain = |effects: &[compiler::Effect]| {
+        !effects.is_empty() && valid_effect_list(effects) && effects.iter().all(|effect| match effect {
+            compiler::Effect::Sidechain { bus, .. } => buses.contains(bus.as_str()),
+            _ => true,
+        })
+    };
     let mut automation_routes = HashSet::new();
     let mut automation_points = 0;
     let mut route_buffer_seconds = 0.0;
@@ -338,6 +382,7 @@ pub(crate) fn validate_score(score: &EventList) -> Result<(), String> {
                 if state.as_ref().is_some_and(|state| !(100.0..=1000.0).contains(&state.tuning_pitch)
                     || !(6.0..=600.0).contains(&state.beats_per_minute) || !(0.0..=1.0).contains(&state.gain)
                     || state.effect_route.is_some_and(|id| !routes.contains(&id))
+                    || state.send.as_ref().is_some_and(|name| !buses.contains(name.as_str()))
                     || state.automation_route.is_some_and(|id| !automation_routes.contains(&id)))
                 {
                     return Err("Invalid isolated note state or effect route".into());
@@ -364,16 +409,21 @@ pub(crate) fn validate_score(score: &EventList) -> Result<(), String> {
                 route_buffer_seconds += effects.iter().map(compiler::Effect::buffer_seconds).sum::<f64>();
                 if !routes.insert(*id) || routes.len() > compiler::MAX_EFFECT_ROUTES
                     || route_buffer_seconds > compiler::MAX_ROUTE_BUFFER_SECONDS
-                    || effects.is_empty() || effects.len() > compiler::MAX_EFFECTS_PER_ROUTE
-                    || effects.iter().any(|effect| match *effect {
-                        compiler::Effect::Compressor(settings) => !settings.valid(),
-                        compiler::Effect::Delay { seconds, feedback, mix } =>
-                            !(0.001..=2.0).contains(&seconds) || !(0.0..=0.85).contains(&feedback) || !(0.0..=1.0).contains(&mix),
-                        compiler::Effect::Reverb { room_size, damping, mix } =>
-                            [room_size, damping, mix].iter().any(|value| !(0.0..=1.0).contains(value)),
-                    })
+                    || !check_chain(effects)
                 {
-                    return Err("Invalid ordered effect route".into());
+                    return Err("Invalid ordered effect route or unknown sidechain bus".into());
+                }
+            }
+            EventKind::SignalBus { name } => {
+                if !declared_buses.insert(name) { return Err(format!("Duplicate signal bus '{name}'")); }
+            }
+            EventKind::EffectReturn { bus, gain, effects } => {
+                returns += 1;
+                route_buffer_seconds += effects.iter().map(compiler::Effect::buffer_seconds).sum::<f64>();
+                if event.time != 0.0 || !buses.contains(bus.as_str()) || !check_chain(effects)
+                    || !(0.0..=1.0).contains(gain) || returns > 16
+                    || route_buffer_seconds > compiler::MAX_ROUTE_BUFFER_SECONDS {
+                    return Err("Invalid effect return or unknown input bus".into());
                 }
             }
             EventKind::TrackAutomation { id, curves } => {
@@ -455,6 +505,59 @@ track playTone(instrument) {
         assert_eq!(rendered, engine.render(&direct));
         assert!(rendered.iter().any(|value| value.abs() > 0.01));
         assert!(loaded.required_presets().is_empty());
+    }
+
+    #[test]
+    fn source_solo_skips_other_assets_and_keeps_call_timing() {
+        let source = r#"
+            const audible = Oscillator({type:"sine"});
+            const alias = audible;
+            const pad = loadPreset("Library/Missing");
+            const ghost = Muted(loadPreset("Library/Disabled"));
+            song.solo = [alias, ghost];
+            tune(audible); backing(); mutedPart();
+            track tune(sound) { track.instrument = sound; A3@1 1 }
+            track backing() { track.instrument = pad; C4@3 3; song.gain = 0.5; }
+            track mutedPart() { track.instrument = ghost; E4@1 1 }
+        "#;
+        let package = SongPackage::compile(source).unwrap();
+        assert!(package.required_presets().is_empty());
+        assert_eq!(package.score().total_beats, 3.0);
+        assert!(package.score().events.iter().any(|event| event.time == 3.0
+            && matches!(event.kind, EventKind::SongWrite { .. })));
+        let notes: Vec<_> = package.score().events.iter().filter_map(|event| match &event.kind {
+            EventKind::Note { instrument, .. } => Some(instrument.waveform.as_str()),
+            _ => None,
+        }).collect();
+        assert_eq!(notes, ["sine", "silence", "silence"]);
+        let cleared = SongPackage::compile(&source.replace("[alias, ghost]", "[]")).unwrap();
+        assert_eq!(cleared.required_presets(), ["Library/Missing"]);
+    }
+
+    #[test]
+    fn muted_binding_keeps_timing_and_skips_audio_assets() {
+        let source = r#"
+const hidden = Muted(loadPreset("Library/Missing"));
+const alias = hidden;
+const chip = Muted(Chip({file: "missing.spc"}));
+play(alias);
+play(chip);
+track play(inst) {
+    track.instrument = inst;
+    A4@1 2
+}
+"#;
+        let package = SongPackage::compile(source).unwrap();
+        assert!(package.required_presets().is_empty());
+        assert_eq!(package.score().total_beats, 2.0);
+        let mut engine = AudioEngine::new(8_000.0);
+        engine.prepare_chips(package.score()).unwrap();
+        let audio = engine.render(package.score());
+        assert!(!audio.is_empty() && audio.iter().all(|sample| *sample == 0.0));
+
+        let shared = "const audible = loadPreset(\"Library/Missing\");\nplay(audible);\n";
+        let shared = SongPackage::compile(&format!("{shared}{source}")).unwrap();
+        assert_eq!(shared.required_presets(), &["Library/Missing"]);
     }
 
     #[test]

@@ -285,6 +285,7 @@ fn grouped_syllables(notes: &[ScheduledNote]) -> HashMap<usize, Vec<super::engli
     let mut unfinished = HashMap::<(usize, usize), Vec<usize>>::new();
     let mut prepared = HashMap::new();
     for (index, note) in notes.iter().enumerate() {
+        if note.instrument.waveform == "silence" { continue; }
         let (Some(cue), Some(instrument)) = (&note.instrument.voice_cue, note.instrument.voice_id)
             else { continue };
         let key = (cue.call, instrument);
@@ -310,6 +311,7 @@ fn prepare_vocals(notes: &mut [ScheduledNote], rate: f64) {
     let mut latest = HashMap::new();
     for index in 0..notes.len() {
         let note = &notes[index];
+        if note.instrument.waveform == "silence" { continue; }
         let (Some(cue), Some(settings), Some(instrument)) = (
             &note.instrument.voice_cue, note.instrument.voice, note.instrument.voice_id,
         ) else { continue; };
@@ -338,6 +340,7 @@ fn prepare_vocals(notes: &mut [ScheduledNote], rate: f64) {
 #[derive(Clone)]
 enum OrderedProcessor {
     Compressor(Compressor),
+    Sidechain(Compressor, Option<usize>),
     Delay(Delay),
     Reverb(Reverb),
 }
@@ -347,6 +350,7 @@ struct VoiceRoute {
     placement: Option<usize>,
     instrument: Option<usize>,
     effects: Option<usize>,
+    send: Option<usize>,
 }
 
 #[derive(Clone, PartialEq)]
@@ -538,7 +542,7 @@ impl Default for MasterEffects {
 }
 
 #[derive(Clone)]
-struct StreamEffects {
+pub(crate) struct StreamEffects {
     chorus: Option<Chorus>,
     delay: Option<Delay>,
     reverb: Option<Reverb>,
@@ -590,19 +594,29 @@ impl StreamEffects {
         }
     }
 
-    fn for_route(effects: &[Effect], rate: f64) -> Self {
+    pub(crate) fn for_route(effects: &[Effect], rate: f64) -> Self {
+        Self::for_buses(effects, rate, &HashMap::new())
+    }
+
+    fn for_buses(effects: &[Effect], rate: f64, buses: &HashMap<&str, usize>) -> Self {
         let ordered = effects.iter().map(|effect| match *effect {
             Effect::Compressor(settings) => OrderedProcessor::Compressor(settings.processor(rate)),
+            Effect::Sidechain { ref bus, settings } =>
+                OrderedProcessor::Sidechain(settings.processor(rate), buses.get(bus.as_str()).copied()),
             Effect::Delay { seconds, feedback, mix } => OrderedProcessor::Delay(
                 Delay::with_params(rate, seconds, seconds, feedback, mix)),
             Effect::Reverb { room_size, damping, mix } => OrderedProcessor::Reverb(
                 Reverb::with_params(rate, room_size, damping, mix)),
         }).collect();
-        let stereo = effects.iter().any(|effect| matches!(effect, Effect::Compressor(_)));
+        let stereo = effects.iter().any(|effect| matches!(effect, Effect::Compressor(_) | Effect::Sidechain { .. }));
         Self { chorus: None, delay: None, reverb: None, compressor: None, ordered, stereo }
     }
 
-    fn process(&mut self, left: f32, right: f32) -> (f32, f32) {
+    pub(crate) fn process(&mut self, left: f32, right: f32) -> (f32, f32) {
+        self.process_with_keys(left, right, |_| 0.0)
+    }
+
+    fn process_with_keys(&mut self, left: f32, right: f32, key: impl Fn(usize) -> f32) -> (f32, f32) {
         let mut frame = (left, right);
         if let Some(chorus) = &mut self.chorus { frame = chorus.process(frame.0, frame.1); }
         if let Some(delay) = &mut self.delay { frame = delay.process(frame.0, frame.1); }
@@ -611,6 +625,8 @@ impl StreamEffects {
         for effect in &mut self.ordered {
             frame = match effect {
                 OrderedProcessor::Compressor(compressor) => compressor.process(frame.0, frame.1),
+                OrderedProcessor::Sidechain(compressor, bus) =>
+                    compressor.process_keyed(frame.0, frame.1, bus.map_or(0.0, &key)),
                 OrderedProcessor::Delay(delay) => delay.process(frame.0, frame.1),
                 OrderedProcessor::Reverb(reverb) => reverb.process(frame.0, frame.1),
             };
@@ -625,7 +641,8 @@ impl StreamEffects {
         if let Some(compressor) = &mut self.compressor { compressor.clear(); }
         for effect in &mut self.ordered {
             match effect {
-                OrderedProcessor::Compressor(compressor) => compressor.clear(),
+                OrderedProcessor::Compressor(compressor) | OrderedProcessor::Sidechain(compressor, _) =>
+                    compressor.clear(),
                 OrderedProcessor::Delay(delay) => delay.clear(),
                 OrderedProcessor::Reverb(reverb) => reverb.clear(),
             }
@@ -656,6 +673,10 @@ pub struct RenderCursor {
     ordered_effect_settings: Vec<(u32, Vec<Effect>)>,
     track_effects: Vec<StreamEffects>,
     track_inputs: Vec<[(f64, f64); RenderCursor::BLOCK_SIZE]>,
+    signal_inputs: Vec<[(f64, f64); RenderCursor::BLOCK_SIZE]>,
+    signal_names: Vec<String>,
+    returns: Vec<Option<(usize, f64)>>,
+    return_settings: Vec<(String, f64, Vec<Effect>)>,
     live_placements: HashSet<usize>,
     live_values: Vec<(TrackParameter, f64)>,
     checkpoints: VecDeque<RenderCheckpoint>,
@@ -781,6 +802,36 @@ impl RenderCursor {
                         }
                     }
                 }
+                if let Some((seconds, group)) = note.instrument.glide.filter(|seconds| *seconds > 0.0)
+                    .zip(note.instrument.glide_group)
+                {
+                    if let Some(index) = self.voices.iter().position(|voice| {
+                        self.scheduled[voice.instance].instrument.glide_group == Some(group)
+                            && matches!(voice.voice, ActiveVoice::Oscillator(_))
+                    }) {
+                        let previous = &mut self.voices[index];
+                        if self.scheduled[previous.instance].start_sample == note.start_sample {
+                            // The first onset at this beat wins on a monophonic instrument.
+                            self.next_note += 1;
+                            continue;
+                        }
+                        let overlap = previous.voice.release_sample().min(note.release_sample)
+                            .saturating_sub(note.start_sample);
+                        if overlap > 0 && previous.route == note.route {
+                            if let ActiveVoice::Oscillator(voice) = &mut previous.voice {
+                                voice.slide_to(note.frequency, overlap.min((seconds * self.engine.sample_rate) as usize));
+                                voice.release_sample = note.release_sample;
+                                previous.instance = self.next_note;
+                                previous.note_gain = note.gain;
+                                previous.target = gain;
+                                previous.ramp_frames = Self::BLOCK_SIZE;
+                                self.next_note += 1;
+                                continue;
+                            }
+                        }
+                        self.voices.remove(index);
+                    }
+                }
                 let voice = if let Some(plan) = &note.vocal {
                     let mut plan = plan.clone();
                     let previous = plan.previous.and_then(|id| self.voices.iter().position(|voice| {
@@ -852,7 +903,7 @@ impl RenderCursor {
 
             let count = end - self.position;
             self.mixer.clear(count);
-            for input in &mut self.track_inputs {
+            for input in self.track_inputs.iter_mut().chain(&mut self.signal_inputs) {
                 input[..count].fill((0.0, 0.0));
             }
             for voice in &mut self.voices {
@@ -861,10 +912,16 @@ impl RenderCursor {
                 } else {
                     &[]
                 };
+                let send = voice.route.send.map(|bus| &mut self.signal_inputs[bus]);
+                let mut send = send.into_iter().flatten();
                 if let Some(bus) = voice.route.effects {
                     let stereo = self.track_effects[bus].stereo;
                     for (index, input) in self.track_inputs[bus][..count].iter_mut().enumerate() {
                         let (left, right) = voice.next_frame(self.position + index, live);
+                        if let Some(signal) = send.next() {
+                            signal.0 += left;
+                            signal.1 += right;
+                        }
                         if stereo {
                             input.0 += left;
                             input.1 += right;
@@ -875,6 +932,10 @@ impl RenderCursor {
                 } else {
                     for index in 0..count {
                         let (left, right) = voice.next_frame(self.position + index, live);
+                        if let Some(signal) = send.next() {
+                            signal.0 += left;
+                            signal.1 += right;
+                        }
                         self.mixer.add_stereo(index, left, right);
                     }
                 }
@@ -910,12 +971,23 @@ impl RenderCursor {
                 for (index, destination) in range.enumerate() {
                     let mut left_sum = self.mixer.sum_at(index);
                     let mut right_sum = self.mixer.sum_right_at(index);
-                    for (effects, input) in self.track_effects.iter_mut().zip(&self.track_inputs) {
-                        let (left, right) = input[index];
-                        let right = if effects.stereo { right } else { left };
-                        let (wet_left, wet_right) = effects.process(left as f32, right as f32);
-                        left_sum += f64::from(wet_left);
-                        right_sum += f64::from(wet_right);
+                    for (route, effects) in self.track_effects.iter_mut().enumerate() {
+                        let (left, right, gain) = if let Some((bus, gain)) = self.returns[route] {
+                            let (left, right) = self.signal_inputs[bus][index];
+                            if effects.stereo { (left, right, gain) } else {
+                                let mono = 0.5 * (left + right);
+                                (mono, mono, gain)
+                            }
+                        } else {
+                            let (left, right) = self.track_inputs[route][index];
+                            (left, if effects.stereo { right } else { left }, 1.0)
+                        };
+                        let (wet_left, wet_right) = effects.process_with_keys(left as f32, right as f32, |bus| {
+                            let (left, right) = self.signal_inputs[bus][index];
+                            left.abs().max(right.abs()) as f32
+                        });
+                        left_sum += f64::from(wet_left) * gain;
+                        right_sum += f64::from(wet_right) * gain;
                     }
                     let mut left_sample = self.mixer.master_sample(left_sum);
                     let mut right_sample = self.mixer.master_sample(right_sum);
@@ -1011,6 +1083,10 @@ impl RenderCursor {
             ordered_effect_settings: self.ordered_effect_settings.clone(),
             track_effects,
             track_inputs: vec![[(0.0, 0.0); Self::BLOCK_SIZE]; self.track_inputs.len()],
+            signal_inputs: vec![[(0.0, 0.0); Self::BLOCK_SIZE]; self.signal_inputs.len()],
+            signal_names: self.signal_names.clone(),
+            returns: self.returns.clone(),
+            return_settings: self.return_settings.clone(),
             live_placements: HashSet::new(),
             live_values: Vec::new(),
             checkpoints: VecDeque::new(),
@@ -1035,6 +1111,8 @@ impl RenderCursor {
         if self.peak_limiter.is_some() || previous.peak_limiter.is_some() || self.monitor_mix != previous.monitor_mix || self.tuning_pitch != previous.tuning_pitch
             || self.effect_settings != previous.effect_settings
             || self.ordered_effect_settings != previous.ordered_effect_settings
+            || self.return_settings != previous.return_settings
+            || self.signal_names != previous.signal_names
             || !automation_matches
         {
             return;
@@ -1253,12 +1331,30 @@ impl AudioEngine {
             EventKind::EffectRoute { id, effects } => Some((*id, effects.clone())),
             _ => None,
         }).collect();
+        let signal_names: Vec<_> = event_list.events.iter().filter_map(|event| match &event.kind {
+            EventKind::SignalBus { name } => Some(name.clone()),
+            _ => None,
+        }).collect();
+        let signals: HashMap<_, _> = signal_names.iter().enumerate()
+            .map(|(index, name)| (name.as_str(), index)).collect();
         let mut ordered_buses = HashMap::new();
         for (id, effects) in &ordered_effect_settings {
             ordered_buses.insert(*id, track_effects.len());
-            track_effects.push(StreamEffects::for_route(effects, self.sample_rate));
+            track_effects.push(StreamEffects::for_buses(effects, self.sample_rate, &signals));
+        }
+        let mut returns = vec![None; track_effects.len()];
+        let return_settings: Vec<_> = event_list.events.iter().filter_map(|event| match &event.kind {
+            EventKind::EffectReturn { bus, gain, effects } => Some((bus.clone(), *gain, effects.clone())),
+            _ => None,
+        }).collect();
+        for (bus, gain, effects) in &return_settings {
+            if let Some(&index) = signals.get(bus.as_str()) {
+                returns.push(Some((index, *gain)));
+                track_effects.push(StreamEffects::for_buses(effects, self.sample_rate, &signals));
+            }
         }
         let track_inputs = vec![[(0.0, 0.0); RenderCursor::BLOCK_SIZE]; track_effects.len()];
+        let signal_inputs = vec![[(0.0, 0.0); RenderCursor::BLOCK_SIZE]; signals.len()];
 
         let track_automation: HashMap<_, _> = event_list.events.iter().filter_map(|event| {
             let EventKind::TrackAutomation { id, curves } = &event.kind else { return None };
@@ -1292,13 +1388,15 @@ impl AudioEngine {
                         tuning_pitch: note_tuning,
                         gain: state.as_ref().map_or(1.0, |state| state.gain),
                         velocity: *velocity / 127.0,
-                        instrument: instrument.clone(),
+                        instrument: self.resolve_oscillator(instrument),
                         vocal: None,
                         automation: state.as_ref().and_then(|state| state.automation_route)
                             .and_then(|id| track_automation.get(&id)).cloned(),
                         route: VoiceRoute {
                             placement: origins.get(index).and_then(|origin| origin.placement),
                             instrument: origins.get(index).and_then(|origin| origin.instrument),
+                            send: state.as_ref().and_then(|note| note.send.as_deref())
+                                .and_then(|name| signals.get(name)).copied(),
                             effects: match state {
                                 Some(state) => state.effect_route.and_then(|id| ordered_buses.get(&id)).copied(),
                                 None => None,
@@ -1321,7 +1419,9 @@ impl AudioEngine {
             target.starts_with("song.").then(|| (target.clone(), value.clone()))
         }).collect();
         let tail_seconds: f64 = if effects.as_ref().is_some_and(StreamEffects::has_tail) { 1.5 } else { 0.5 };
-        let tail_seconds = ordered_effect_settings.iter().fold(tail_seconds, |tail, (_, effects)| {
+        let chains = ordered_effect_settings.iter().map(|(_, effects)| effects)
+            .chain(return_settings.iter().map(|(_, _, effects)| effects));
+        let tail_seconds = chains.fold(tail_seconds, |tail, effects| {
             let route_tail: f64 = effects.iter().map(|effect| match *effect {
                 Effect::Delay { seconds, feedback, mix } if mix > 0.0 => {
                     let repeats = (0.001_f64.ln() / feedback.ln()).ceil() + 1.0;
@@ -1399,12 +1499,31 @@ impl AudioEngine {
             ordered_effect_settings,
             track_effects,
             track_inputs,
+            signal_inputs,
+            signal_names,
+            returns,
+            return_settings,
             live_placements: HashSet::new(),
             live_values: Vec::new(),
             checkpoints: VecDeque::new(),
             loop_checkpoint: None,
             checkpoint_interval: ((self.sample_rate * 15.0) as usize).max(1),
         }
+    }
+
+    fn resolve_oscillator(&self, instrument: &InstrumentConfig) -> InstrumentConfig {
+        let preset = instrument.preset_ref.as_ref().and_then(|name| self.preset_registry.get(name));
+        if let Some(RegisteredPreset::Composite(composite)) = preset.map(AsRef::as_ref) {
+            if let Some(config) = composite.solo_oscillator() {
+                return InstrumentConfig {
+                    glide_group: instrument.glide_group,
+                    cutoff: instrument.cutoff.or(config.cutoff),
+                    resonance: instrument.resonance.or(config.resonance),
+                    ..config.clone()
+                };
+            }
+        }
+        instrument.clone()
     }
 
     fn release_seconds(&self, instrument: &crate::compiler::InstrumentConfig) -> f64 {
@@ -1434,6 +1553,7 @@ impl AudioEngine {
     }
 
     fn start_voice(&self, note: &ScheduledNote) -> Option<ActiveVoice> {
+        if note.instrument.waveform == "silence" { return None; }
         if let Some(settings) = &note.instrument.chip {
             let buffer = self.chip_buffer(settings)?;
             return Some(ActiveVoice::Chip(ChipVoice::start(
@@ -1570,6 +1690,127 @@ impl AudioEngine {
 mod tests {
     use super::*;
     use crate::compiler::{EndMode, Event, EventKind, EventList, InstrumentConfig};
+
+    #[test]
+    fn oscillator_glides_within_one_call_and_seeks_through_the_glide() {
+        let score = crate::package::SongPackage::compile(r#"
+            const lead = Oscillator({ type: "saw", glide: 0.18 });
+            phrase() 0.25;
+            phrase() 2;
+            track phrase() {
+                track.instrument = lead;
+                A3@0.8 0.5
+                E4@0.6 1
+            }
+        "#).unwrap();
+        let mut cursor = AudioEngine::new(8_000.0).render_cursor(score.score());
+        let mut sample = vec![0.0; 2_201];
+        cursor.render_channels(&mut sample, None);
+        // Two independent calls, each with one active voice. A3 still sounds
+        // in the second call, while the first has already retargeted to E4.
+        assert_eq!(cursor.voices.len(), 2);
+        let voice = |index: usize| match &cursor.voices[index].voice {
+            ActiveVoice::Oscillator(voice) => voice.oscillator.frequency,
+            _ => unreachable!(),
+        };
+        assert!(voice(0) > 220.0 && voice(0) < 330.0);
+        assert_eq!(voice(1), 220.0);
+        let checkpoint = cursor.checkpoint();
+        let mut expected = [0.0; 700];
+        cursor.render_channels(&mut expected, None);
+        cursor.restore(&checkpoint);
+        let mut resumed = [0.0; 700];
+        cursor.render_channels(&mut resumed, None);
+        assert_eq!(expected, resumed);
+    }
+
+    #[test]
+    fn glide_leads_limit_same_beat_and_releasing_voices_without_limiting_pads() {
+        let score = crate::package::SongPackage::compile(r#"
+            const sound = Oscillator({type: "saw", glide: 0.1, release: 0.5});
+            hit();
+            track hit() {
+                track.instrument = sound;
+                A3@0.2 C4@0.8 0.5
+                E4@0.5 1
+            }
+        "#).unwrap();
+        let mut cursor = AudioEngine::new(8_000.0).render_cursor(score.score());
+        cursor.render_channels(&mut [0.0; 1], None);
+        assert_eq!(cursor.voices.len(), 1, "The first same-beat onset wins");
+        cursor.render_channels(&mut [0.0; 2_000], None);
+        assert_eq!(cursor.voices.len(), 1, "A fresh onset replaces the old release");
+        assert_eq!(cursor.voices[0].instance, 2);
+
+        let score = crate::package::SongPackage::compile(r#"
+            const pad = Oscillator({type: "sine", release: 0.03, modWheelCutoff: 24, lowpass: 900});
+            chord();
+            track chord() {
+                track.instrument = pad;
+                A3@0.2 C4@0.8 1
+            }
+        "#).unwrap();
+        let mut cursor = AudioEngine::new(8_000.0).render_cursor(score.score());
+        cursor.render_channels(&mut [0.0; 1], None);
+        assert_eq!(cursor.voices.len(), 2);
+        cursor.render_channels(&mut [0.0; 1_600], None);
+        assert_eq!(cursor.voices.len(), 1);
+        assert_eq!(cursor.voices[0].instance, 1, "The pad's longer note keeps sounding");
+    }
+
+    #[test]
+    fn named_sidechain_tracks_key_hits_and_solo_silences_the_key() {
+        let source = r#"
+            const kick = Oscillator({type: "sine", gain: 0.65, attack: 0.004, release: 0.04});
+            const bass = Oscillator({type: "sine", gain: 0.35, attack: 0.004});
+            const duck = Compressor({sidechain: "kick", threshold: -30, ratio: 8, attack: 0.004, release: 0.08});
+            pulse(); low();
+            track pulse() {
+                track.instrument = kick;
+                track.send = "kick";
+                A6@0.6 1
+            }
+            track low() {
+                track.instrument = bass;
+                track.effects = [duck];
+                A2@2 2
+            }
+        "#;
+        let engine = AudioEngine::new(8_000.0);
+        let package = crate::package::SongPackage::compile(source).unwrap();
+        let package = crate::package::SongPackage::from_bytes(&package.to_bytes().unwrap()).unwrap();
+        let ducked = engine.render(package.score());
+        let moved = crate::package::SongPackage::compile(&source.replace("A6@0.6", "0.7 A6@0.6")).unwrap();
+        let moved = engine.render(moved.score());
+        let solo = crate::package::SongPackage::compile(&format!("song.solo = [bass];\n{source}")).unwrap();
+        let dry = engine.render(solo.score());
+        let bass_energy = |samples: &[f64]| samples[640..1440].iter().zip(640..1440)
+            .map(|(sample, index)| sample * (std::f64::consts::TAU * 110.0 * index as f64 / 8_000.0).sin())
+            .sum::<f64>().abs();
+        assert!(bass_energy(&ducked) < bass_energy(&dry) * 0.45);
+        assert!((bass_energy(&moved) - bass_energy(&dry)).abs() < 0.01);
+        let mut resumed = engine.render_cursor(package.score());
+        resumed.seek(720);
+        let mut frames = [0.0; 256];
+        resumed.render_channels(&mut frames, None);
+        assert_eq!(frames.as_slice(), &ducked[720..976]);
+        let unknown = source.replace("track.send = \"kick\"", "track.send = \"other\"");
+        assert!(crate::package::SongPackage::compile(&unknown).is_err());
+    }
+
+    #[test]
+    fn parallel_return_produces_a_shared_delay_tail_after_the_dry_voices_end() {
+        let package = crate::package::SongPackage::compile(r#"
+            const key = Oscillator({type: "sine", gain: 0.3, release: 0.01});
+            song.return = { bus: "echo", gain: 0.4, effects: [Delay({ beats: 1, mix: 1 })] };
+            ping(); answer();
+            track ping() { track.instrument = key; track.send = "echo"; A3@0.2 1 }
+            track answer() { track.instrument = key; track.send = "echo"; E4@0.2 1 }
+        "#).unwrap();
+        let output = AudioEngine::new(8_000.0).render(package.score());
+        assert!(output[1600..3600].iter().all(|sample| sample.abs() < 1e-6));
+        assert!(output[4000..4700].iter().any(|sample| sample.abs() > 0.03));
+    }
 
     fn make_simple_song() -> EventList {
         EventList {

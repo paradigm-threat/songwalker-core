@@ -71,7 +71,7 @@ pub(super) fn cursor_context(program: &Program, at: usize) -> Result<CursorConte
 
 #[derive(Clone)]
 enum EffectDefinition {
-    Compressor(crate::dsp::compressor::CompressorSettings),
+    Compressor(crate::dsp::compressor::CompressorSettings, Option<String>),
     Delay {
         beats: f64,
         feedback: f64,
@@ -87,7 +87,8 @@ enum EffectDefinition {
 impl EffectDefinition {
     fn at_tempo(&self, bpm: f64) -> Result<Effect, String> {
         Ok(match *self {
-            Self::Compressor(settings) => Effect::Compressor(settings),
+            Self::Compressor(settings, Some(ref bus)) => Effect::Sidechain { bus: bus.clone(), settings },
+            Self::Compressor(settings, None) => Effect::Compressor(settings),
             Self::Delay {
                 beats,
                 feedback,
@@ -132,6 +133,7 @@ struct TrackState {
     values: Rc<HashMap<String, f64>>,
     effects: Rc<Vec<EffectDefinition>>,
     automation_route: Option<usize>,
+    send: Option<String>,
 }
 
 struct Body<'a> {
@@ -180,6 +182,7 @@ struct Timeline<'a> {
     effects: HashMap<String, EffectDefinition>,
     next_call: usize,
     next_route: u32,
+    signal_buses: HashSet<String>,
     route_buffer_seconds: f64,
     reference_bpm: f64,
     reference_tuning: f64,
@@ -231,6 +234,7 @@ pub(super) fn compile(ctx: &mut CompileCtx, program: &Program) -> Result<(), Str
         effects: HashMap::new(),
         next_call: 1,
         next_route: 0,
+        signal_buses: HashSet::new(),
         route_buffer_seconds: 0.0,
         reference_bpm: 120.0,
         reference_tuning: 440.0,
@@ -263,6 +267,7 @@ pub(super) fn compile(ctx: &mut CompileCtx, program: &Program) -> Result<(), Str
             values: Rc::default(),
             effects: Rc::default(),
             automation_route: None,
+            send: None,
         },
     });
 
@@ -492,6 +497,34 @@ impl<'a> Timeline<'a> {
             property if property.starts_with("track.") && call.name.is_none() => Err(format!(
                 "{property} requires a track function. Use song.* for song defaults."
             )),
+            "song.solo" if call.name.is_none() => Ok(()),
+            "song.solo" => Err("Use song.solo at the song level".into()),
+            "song.return" if call.name.is_none() && moment(call.at) == 0.0 => {
+                let Expr::ObjectLit(fields) = value else {
+                    return Err("song.return needs { bus, gain, effects }".into());
+                };
+                let mut bus = None;
+                let mut gain = None;
+                let mut effects = None;
+                for (name, value) in fields {
+                    match name.as_str() {
+                        "bus" if bus.is_none() => bus = Some(bus_name(value)?),
+                        "gain" if gain.is_none() => gain = Some(number(ctx, "return gain", value, 0.0, 1.0)?),
+                        "effects" if effects.is_none() => {
+                            let Expr::Array(chain) = value else { return Err("Return effects need an array".into()); };
+                            effects = Some(chain.iter().map(|effect| self.effect(ctx, effect)?.at_tempo(call.state.tempo))
+                                .collect::<Result<Vec<_>, _>>()?);
+                        }
+                        _ => return Err(format!("Unknown or repeated return field '{name}'")),
+                    }
+                }
+                ctx.emit(EventKind::EffectReturn {
+                    bus: bus.ok_or("Return needs a named bus")?,
+                    gain: gain.unwrap_or(0.25),
+                    effects: effects.ok_or("Return needs an effects array")?,
+                })
+            }
+            "song.return" => Err("Declare returns at beat zero at the song level".into()),
             "song.endMode" => compile_assignment(ctx, target, value, span),
             "song.instrument" => {
                 ctx.song_instrument = Some(bind_instrument(ctx, value, || {
@@ -541,6 +574,18 @@ impl<'a> Timeline<'a> {
                 }
                 call.state.automation_route = Some(call.order);
                 ctx.emit(EventKind::TrackAutomation { id: call.order, curves })
+            }
+            "track.send" => {
+                if matches!(value, Expr::StringLit(name) if name.is_empty()) {
+                    call.state.send = None;
+                    return Ok(());
+                }
+                let name = bus_name(value)?;
+                if self.signal_buses.insert(name.clone()) {
+                    ctx.emit(EventKind::SignalBus { name: name.clone() })?;
+                }
+                call.state.send = Some(name);
+                Ok(())
             }
             "track.effects" => {
                 let Expr::Array(effects) = value else {
@@ -809,6 +854,9 @@ impl<'a> Timeline<'a> {
                 return Err(format!("Duplicate effect setting '{name}'"));
             }
         }
+        let sidechain = if function == "Compressor" {
+            fields.remove("sidechain").map(bus_name).transpose()?
+        } else { None };
         let mut field = |key, default, low, high| {
             fields
                 .remove(key)
@@ -822,7 +870,7 @@ impl<'a> Timeline<'a> {
                 attack: field("attack", 0.015, 0.0001, 1.0)?,
                 release: field("release", 0.12, 0.001, 5.0)?,
                 makeup_gain: field("makeupGain", 0.0, -24.0, 24.0)?,
-            }),
+            }, sidechain),
             "Delay" => EffectDefinition::Delay {
                 beats: field("beats", 0.5, 0.03125, 4.0)?,
                 feedback: field("feedback", 0.25, 0.0, 0.85)?,
@@ -898,6 +946,9 @@ impl<'a> Timeline<'a> {
             } = &mut event.kind
             {
                 if let Some(cue) = &mut instrument.voice_cue { cue.call = call.order; }
+                if instrument.glide.is_some() || instrument.preset_ref.is_some() {
+                    instrument.glide_group = located.origin.instrument.map(|id| [call.order, id]);
+                }
                 if let Some(cutoff) = call.state.values.get("track.cutoff").copied() {
                     instrument.cutoff = Some(cutoff);
                 }
@@ -914,6 +965,7 @@ impl<'a> Timeline<'a> {
                     gain: call.state.gain,
                     effect_route: call.route.as_ref().map(|(id, _)| *id),
                     automation_route: call.state.automation_route,
+                    send: call.state.send.clone(),
                 });
                 if let (Some(id), Some(placements)) = (call.placement, &mut ctx.placements) {
                     placements[id].end_beat = placements[id].end_beat.max(event.time + *gate);
@@ -922,6 +974,12 @@ impl<'a> Timeline<'a> {
         }
         Ok(())
     }
+}
+
+fn bus_name(expr: &Expr) -> Result<String, String> {
+    let Expr::StringLit(name) = expr else { return Err("Use a quoted signal bus name".into()); };
+    if !crate::package::valid_bus_name(name) { return Err(format!("Invalid signal bus name '{name}'")); }
+    Ok(name.clone())
 }
 
 fn next_statement<'a>(

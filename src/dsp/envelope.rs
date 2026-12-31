@@ -1,5 +1,7 @@
 //! ADSR Envelope generator.
 
+use crate::compiler::ModulationEnvelope;
+
 /// Envelope stages.
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Stage {
@@ -48,12 +50,27 @@ impl Envelope {
         }
     }
 
+    pub(super) fn from_modulation(rate: f64, config: ModulationEnvelope) -> (Self, f64) {
+        let mut envelope = Self::new(rate);
+        envelope.attack = config.attack;
+        envelope.decay = config.decay;
+        envelope.sustain = config.sustain;
+        envelope.release = config.release;
+        (envelope, config.depth)
+    }
+
     /// Trigger the envelope (note on).
     pub fn gate_on(&mut self) {
         self.stage = Stage::Attack;
         self.stage_samples = (self.attack * self.sample_rate) as usize;
         self.stage_counter = 0;
         self.start_level = self.level; // retrigger from current level
+    }
+
+    /// Start a new note without inheriting modulation from its predecessor.
+    pub(super) fn restart(&mut self) {
+        self.level = 0.0;
+        self.gate_on();
     }
 
     /// Release the envelope (note off).
