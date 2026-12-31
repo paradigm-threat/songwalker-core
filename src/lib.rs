@@ -101,14 +101,63 @@ pub struct SongDocument {
     presets: Vec<String>,
 }
 
+#[derive(serde::Serialize)]
+struct Inspection<'a> {
+    program: &'a ast::Program,
+    score: &'a compiler::EventList,
+    cursor_beat: f64,
+    source_timing: &'a [compiler::SourceTiming],
+    origins: &'a [compiler::EditorOrigin],
+    placements: &'a [compiler::EditorPlacement],
+    instruments: &'a [compiler::EditorInstrument],
+    required_presets: &'a [String],
+    libraries: &'a [libraries::SampleLibrary],
+    kit_bindings: &'a [compiler::KitBinding],
+}
+
+impl SongDocument {
+    fn compile(source: &str) -> Result<Self, String> {
+        let program = parse(source).map_err(|error| error.to_string())?;
+        let output = compiler::compile_for_editor(&program)?;
+        let presets = package::preset_names(&output.score);
+        Ok(Self { source: source.to_owned(), program, output, presets })
+    }
+
+    fn projection(&self) -> Inspection<'_> {
+        Inspection {
+            program: &self.program,
+            score: &self.output.score,
+            cursor_beat: self.output.cursor_beat,
+            source_timing: &self.output.source_timing,
+            origins: &self.output.origins,
+            placements: &self.output.placements,
+            instruments: &self.output.instruments,
+            required_presets: &self.presets,
+            libraries: &self.output.libraries,
+            kit_bindings: &self.output.kit_bindings,
+        }
+    }
+}
+
+/// Project inspection for native editors using the same compiler as the web workspace.
+pub fn native_song_inspection(source: &str) -> Result<String, String> {
+    let document = SongDocument::compile(source)?;
+    serde_json::to_string(&document.projection()).map_err(|error| error.to_string())
+}
+
+/// Apply the shared editor's note movement rules and return UTF-16 source edits.
+pub fn native_song_move(source: &str, event: usize, delta: f64, midi: i32) -> Result<String, String> {
+    if !delta.is_finite() { return Err("Invalid note movement".into()); }
+    let document = SongDocument::compile(source)?;
+    editor_move::NoteMove::prepare(source, &document.program, &document.output, event)?
+        .patch_json(delta, midi)
+}
+
 #[wasm_bindgen]
 impl SongDocument {
     #[wasm_bindgen(constructor)]
     pub fn new(source: &str) -> Result<SongDocument, JsValue> {
-        let program = parse(source).map_err(|error| JsValue::from_str(&error.to_string()))?;
-        let output = compiler::compile_for_editor(&program).map_err(|error| JsValue::from_str(&error))?;
-        let presets = package::preset_names(&output.score);
-        Ok(Self { source: source.to_owned(), program, output, presets })
+        Self::compile(source).map_err(|error| JsValue::from_str(&error))
     }
 
     /// Prepare the same source for a track audition that bypasses song.solo.
@@ -120,32 +169,7 @@ impl SongDocument {
     }
 
     pub fn inspection(&self) -> Result<JsValue, JsValue> {
-        #[derive(serde::Serialize)]
-        struct Inspection<'a> {
-            program: &'a ast::Program,
-            score: &'a compiler::EventList,
-            cursor_beat: f64,
-            source_timing: &'a [compiler::SourceTiming],
-            origins: &'a [compiler::EditorOrigin],
-            placements: &'a [compiler::EditorPlacement],
-            instruments: &'a [compiler::EditorInstrument],
-            required_presets: &'a [String],
-            libraries: &'a [libraries::SampleLibrary],
-            kit_bindings: &'a [compiler::KitBinding],
-        }
-        let inspection = Inspection {
-            program: &self.program,
-            score: &self.output.score,
-            cursor_beat: self.output.cursor_beat,
-            source_timing: &self.output.source_timing,
-            origins: &self.output.origins,
-            placements: &self.output.placements,
-            instruments: &self.output.instruments,
-            required_presets: &self.presets,
-            libraries: &self.output.libraries,
-            kit_bindings: &self.output.kit_bindings,
-        };
-        serde::Serialize::serialize(&inspection, &serde_wasm_bindgen::Serializer::new().serialize_maps_as_objects(true))
+        serde::Serialize::serialize(&self.projection(), &serde_wasm_bindgen::Serializer::new().serialize_maps_as_objects(true))
             .map_err(|error| JsValue::from_str(&error.to_string()))
     }
 

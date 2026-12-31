@@ -299,6 +299,11 @@ impl NoteMove {
         )
     }
 
+    pub(crate) fn patch_json(&self, delta: f64, midi: i32) -> Result<String, String> {
+        let preview = self.patch(delta, midi, true)?;
+        serde_json::to_string(&preview).map_err(|error| error.to_string())
+    }
+
     fn patch(&self, delta: f64, midi: i32, snap: bool) -> Result<MovePreview, &'static str> {
         if !delta.is_finite() || !(0..=127).contains(&midi) {
             return Err("Choose a valid pitch and beat.");
