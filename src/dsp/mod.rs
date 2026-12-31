@@ -23,3 +23,5 @@ pub mod reverb;
 pub mod sampler;
 pub mod tuner;
 pub mod voice;
+
+pub(crate) mod phrase;

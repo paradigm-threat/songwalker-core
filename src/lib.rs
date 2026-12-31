@@ -189,15 +189,23 @@ impl SongDocument {
     pub fn mastering_stream(&self, sample_rate: u32, presets_json: &str, gain: f64, ceiling: Option<f64>) -> Result<SongStream, JsValue> {
         use compiler::{Event, EventKind};
         let mut score = self.output.score.clone();
-        score.events.retain(|event| !matches!(&event.kind, EventKind::SetProperty { target, .. }
-            if target == "song.masterGainDb" || target == "song.peakCeilingDbtp"));
+        let mut origins = Vec::new();
+        let mut original = self.output.origins.iter();
+        score.events.retain(|event| {
+            let origin = original.next().cloned().unwrap_or_default();
+            let keep = !matches!(&event.kind, EventKind::SetProperty { target, .. }
+                if target == "song.masterGainDb" || target == "song.peakCeilingDbtp");
+            if keep { origins.push(origin); }
+            keep
+        });
         for (target, value) in [("song.masterGainDb", Some(gain)), ("song.peakCeilingDbtp", ceiling)] {
             if let Some(value) = value {
                 score.events.insert(0, Event { time: 0.0, track_name: None,
                     kind: EventKind::SetProperty { target: target.into(), value: value.to_string() } });
+                origins.insert(0, compiler::EditorOrigin::default());
             }
         }
-        SongStream::from_score(&score, &self.presets, sample_rate, presets_json, &[])
+        SongStream::from_scoped_score(&score, &self.presets, sample_rate, presets_json, &origins, &self.output.placements)
     }
 
     pub fn quality_score(&self, rules_json: &str) -> Result<String, JsValue> {
@@ -230,7 +238,8 @@ impl SongDocument {
         serde_json::to_string(&report).map_err(|error| JsValue::from_str(&error.to_string()))
     }
     pub fn stream(&self, sample_rate: u32, presets_json: &str) -> Result<SongStream, JsValue> {
-        SongStream::from_score(&self.output.score, &self.presets, sample_rate, presets_json, &self.output.origins)
+        SongStream::from_scoped_score(&self.output.score, &self.presets, sample_rate, presets_json,
+            &self.output.origins, &self.output.placements)
     }
 
     /// End the schedule at the call boundary and let the same renderer finish its tails.
@@ -251,7 +260,8 @@ impl SongDocument {
             }
         }
         let presets = package::preset_names(&score);
-        SongStream::from_score(&score, &presets, sample_rate, presets_json, &self.output.origins[..count])
+        SongStream::from_scoped_score(&score, &presets, sample_rate, presets_json,
+            &self.output.origins[..count], &self.output.placements)
     }
 }
 
@@ -488,6 +498,14 @@ struct WasmLoadedPreset {
     split_points: Option<Vec<u8>>,
     #[serde(default)]
     audition_effects: Vec<compiler::Effect>,
+    #[serde(default)]
+    phrase: Option<WasmLoadedPhrase>,
+}
+
+#[derive(serde::Deserialize)]
+struct WasmLoadedPhrase {
+    contour: Vec<dsp::phrase::PitchFrame>,
+    config: dsp::phrase::Config,
 }
 
 /// Build a sampler from zones.
@@ -548,6 +566,16 @@ fn build_composite(
 
 /// Build a preset (sampler or composite) from the WASM-transferred data.
 fn build_preset(preset: &WasmLoadedPreset) -> Result<dsp::engine::RegisteredPreset, String> {
+    if let Some(phrase) = &preset.phrase {
+        let [zone] = preset.zones.as_slice() else { return Err("Phrase requires one source zone".into()); };
+        if zone.sample_rate != 22_050 || zone.samples.is_empty() || zone.samples.len() > 30 * 22_050
+            || zone.samples.iter().any(|sample| !sample.is_finite())
+            || phrase.contour.len() > 4096 {
+            return Err("Phrase needs finite mono PCM at 22.05 kHz for up to 30 seconds".into());
+        }
+        return dsp::phrase::Engine::new(zone.samples.clone(), phrase.contour.clone(), phrase.config.clone())
+            .map(dsp::engine::RegisteredPreset::Phrase);
+    }
     Ok(if preset.preset_type.as_deref() == Some("composite") || !preset.children.is_empty() {
         dsp::engine::RegisteredPreset::Composite(build_composite(
             preset.mode.as_deref().unwrap_or("layer"),
@@ -589,6 +617,7 @@ fn registered_engine(
             dsp::engine::RegisteredPreset::Composite(composite) => {
                 engine.register_composite(preset.name, composite)
             }
+            dsp::engine::RegisteredPreset::Phrase(phrase) => engine.register_phrase(preset.name, phrase),
         }
     }
     if let Some(missing) = required.iter().find(|name| !loaded.contains(*name)) {
@@ -612,14 +641,17 @@ pub struct SongStream {
 impl SongStream {
     #[wasm_bindgen(constructor)]
     pub fn new(source: &str, sample_rate: u32, presets_json: &str) -> Result<SongStream, JsValue> {
-        let package =
-            package::SongPackage::compile(source).map_err(|err| JsValue::from_str(&err))?;
-        Self::from_score(package.score(), package.required_presets(), sample_rate, presets_json, &[])
+        SongDocument::new(source)?.stream(sample_rate, presets_json)
     }
 
     /// Replay a compiled score without evaluating its source on the receiver.
     pub fn from_package(bytes: &[u8], sample_rate: u32, presets_json: &str) -> Result<SongStream, JsValue> {
         let package = package::SongPackage::from_bytes(bytes).map_err(|error| JsValue::from_str(&error))?;
+        let presets: Vec<WasmLoadedPreset> = serde_json::from_str(presets_json)
+            .map_err(|error| JsValue::from_str(&error.to_string()))?;
+        if presets.iter().any(|preset| preset.phrase.is_some()) {
+            return Err(JsValue::from_str("Phrase playback requires the Songwalker source and its track-call placements"));
+        }
         Self::from_score(package.score(), package.required_presets(), sample_rate, presets_json, &[])
     }
 
@@ -680,7 +712,7 @@ impl SongStream {
             return Err(JsValue::from_str("Prepare the edited song's instruments before playback"));
         }
         let timing = package::score_timing(&document.output.score).map_err(|error| JsValue::from_str(&error))?;
-        let cursor = self.cursor.edited_score(&document.output.score, &document.output.origins);
+        let cursor = self.cursor.edited_score(&document.output.score, &document.output.origins, &document.output.placements);
         let frames = cursor.remaining();
         Ok(Self { cursor, bpm: timing.bpm, tuning_hz: timing.tuning_hz, frames })
     }
@@ -732,10 +764,21 @@ impl SongStream {
         presets_json: &str,
         origins: &[compiler::EditorOrigin],
     ) -> Result<Self, JsValue> {
+        Self::from_scoped_score(score, required_presets, sample_rate, presets_json, origins, &[])
+    }
+
+    fn from_scoped_score(
+        score: &compiler::EventList,
+        required_presets: &[String],
+        sample_rate: u32,
+        presets_json: &str,
+        origins: &[compiler::EditorOrigin],
+        placements: &[compiler::EditorPlacement],
+    ) -> Result<Self, JsValue> {
         let mut engine = registered_engine(sample_rate, presets_json, required_presets)?;
         engine.prepare_chips(score).map_err(|error| JsValue::from_str(&error))?;
         let timing = package::score_timing(score).map_err(|err| JsValue::from_str(&err))?;
-        let cursor = engine.render_routed_cursor(score, None, origins);
+        let cursor = engine.render_scoped_cursor(score, None, origins, placements);
         let frames = cursor.remaining();
         Ok(Self { cursor, bpm: timing.bpm, tuning_hz: timing.tuning_hz, frames })
     }
@@ -747,13 +790,10 @@ pub fn render_song_samples_with_presets(
     sample_rate: u32,
     presets_json: &str,
 ) -> Result<Vec<f32>, JsValue> {
-    let package = package::SongPackage::compile(source).map_err(|err| JsValue::from_str(&err))?;
-    let mut engine = registered_engine(sample_rate, presets_json, package.required_presets())?;
-    engine.prepare_chips(package.score()).map_err(|error| JsValue::from_str(&error))?;
-    let mut cursor = engine.render_cursor(package.score());
-    browser_export_frames(&cursor)?;
-    let mut samples = vec![0.0; cursor.remaining()];
-    cursor.render_into(&mut samples);
+    let mut stream = SongDocument::new(source)?.stream(sample_rate, presets_json)?;
+    browser_export_frames(&stream.cursor)?;
+    let mut samples = vec![0.0; stream.frames];
+    stream.cursor.render_into(&mut samples);
     Ok(samples.into_iter().map(|value| value as f32).collect())
 }
 
@@ -763,11 +803,13 @@ pub fn render_song_wav_with_presets(
     sample_rate: u32,
     presets_json: &str,
 ) -> Result<Vec<u8>, JsValue> {
-    let package = package::SongPackage::compile(source).map_err(|err| JsValue::from_str(&err))?;
-    let mut engine = registered_engine(sample_rate, presets_json, package.required_presets())?;
-    engine.prepare_chips(package.score()).map_err(|error| JsValue::from_str(&error))?;
-    browser_export_frames(&engine.render_cursor(package.score()))?;
-    let pcm = engine.render_pcm_i16(package.score());
+    let mut stream = SongDocument::new(source)?.stream(sample_rate, presets_json)?;
+    browser_export_frames(&stream.cursor)?;
+    let mut pcm = Vec::with_capacity(stream.frames * 2);
+    while stream.position() < stream.frames {
+        pcm.extend(stream.next_stereo(4096).into_iter().map(|value|
+            (f64::from(value).clamp(-1.0, 1.0) * f64::from(i16::MAX)) as i16));
+    }
     Ok(dsp::renderer::encode_wav_public(&pcm, sample_rate, 2))
 }
 
@@ -918,6 +960,18 @@ impl MidiPreset {
             .map_err(|error| JsValue::from_str(&error))
     }
 
+    pub fn phrase(&self, rate: u32) -> Result<Option<MidiPhrase>, JsValue> {
+        validate_sample_rate(rate)?;
+        Ok(match &self.0 {
+            dsp::engine::RegisteredPreset::Phrase(engine) => {
+                let mut engine = engine.fork();
+                engine.at_output_rate(f64::from(rate));
+                Some(MidiPhrase(engine))
+            }
+            _ => None,
+        })
+    }
+
     pub fn start(&self, pitch: &str, velocity: f64, tuning_hz: f64, rate: u32,
                  instrument: &str) -> Result<MidiVoice, JsValue> {
         validate_sample_rate(rate)?;
@@ -934,6 +988,8 @@ impl MidiPreset {
                     .map(dsp::composite::CompositeVoice::Sampler).into_iter().collect(),
             dsp::engine::RegisteredPreset::Composite(preset) =>
                 preset.trigger_note(key, velocity, tuning_hz, rate),
+            dsp::engine::RegisteredPreset::Phrase(_) =>
+                return Err(JsValue::from_str("Phrase presets use the shared Phrase audition transport")),
         };
         let config = match &self.0 {
             dsp::engine::RegisteredPreset::Composite(preset) => preset.solo_oscillator().unwrap_or(&config),
@@ -944,6 +1000,33 @@ impl MidiPreset {
             voice.effects = Some(dsp::engine::StreamEffects::for_route(&self.1, rate));
         }
         Ok(voice)
+    }
+}
+
+#[wasm_bindgen]
+pub struct MidiPhrase(dsp::phrase::Engine);
+
+#[wasm_bindgen]
+impl MidiPhrase {
+    pub fn note_on(&mut self, key: u8, velocity: f32) {
+        if key < 128 && velocity.is_finite() {
+            self.0.note_on(key, (velocity / 127.0).clamp(0.0, 1.0));
+        }
+    }
+
+    pub fn note_off(&mut self, key: u8) {
+        self.0.note_off(key);
+    }
+
+    #[wasm_bindgen(getter)]
+    pub fn sounding(&self) -> bool {
+        self.0.sounding()
+    }
+
+    pub fn render(&mut self, frames: usize) -> Vec<f32> {
+        let mut output = vec![0.0; frames.min(4096)];
+        self.0.render(&mut output);
+        output
     }
 }
 

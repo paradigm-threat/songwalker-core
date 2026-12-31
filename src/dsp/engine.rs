@@ -22,10 +22,14 @@ use super::voice::Voice;
 use super::vocal::{PreparedVoice, VocalVoice};
 use crate::vocal::VocalOverlap;
 
+mod phrase_schedule;
+use phrase_schedule::PhraseSchedule;
+
 /// A registered preset — either a sampler or a composite instrument.
 #[derive(Debug, Clone)]
 pub enum RegisteredPreset {
     Sampler(Sampler),
+    Phrase(super::phrase::Engine),
     Composite(CompositeInstrument),
 }
 
@@ -345,7 +349,7 @@ enum OrderedProcessor {
     Reverb(Reverb),
 }
 
-#[derive(Clone, Copy, Default, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 struct VoiceRoute {
     placement: Option<usize>,
     instrument: Option<usize>,
@@ -660,6 +664,7 @@ pub struct RenderCursor {
     peak_limiter: Option<super::peak_limiter::PeakLimiter>,
     engine: AudioEngine,
     scheduled: Arc<[ScheduledNote]>,
+    phrases: PhraseSchedule,
     tuning_pitch: f64,
     total_samples: usize,
     position: usize,
@@ -690,6 +695,7 @@ struct RenderCheckpoint {
     position: usize,
     next_note: usize,
     voices: Vec<RoutedVoice>,
+    phrases: PhraseSchedule,
     effects: Option<StreamEffects>,
     automation: Option<Automation>,
     track_effects: Vec<StreamEffects>,
@@ -940,6 +946,24 @@ impl RenderCursor {
                     }
                 }
             }
+            if !self.phrases.is_empty() {
+                for index in 0..count {
+                    self.phrases.frame(self.position + index, |route, sample| {
+                        let sample = sample * self.monitor_mix.gain(route);
+                        if let Some(bus) = route.send {
+                            self.signal_inputs[bus][index].0 += sample;
+                            self.signal_inputs[bus][index].1 += sample;
+                        }
+                        if let Some(bus) = route.effects {
+                            let input = &mut self.track_inputs[bus][index];
+                            input.0 += sample;
+                            if self.track_effects[bus].stereo { input.1 += sample; }
+                        } else {
+                            self.mixer.add_stereo(index, sample, sample);
+                        }
+                    });
+                }
+            }
             let range = self.position - start..end - start;
             if self.track_effects.is_empty() {
                 if let Some(right) = right.as_deref_mut() {
@@ -1034,6 +1058,7 @@ impl RenderCursor {
             position: self.position,
             next_note: self.next_note,
             voices: self.voices.clone(),
+            phrases: self.phrases.clone(),
             effects: self.effects.clone(),
             automation: self.automation.clone(),
             track_effects: self.track_effects.clone(),
@@ -1046,8 +1071,9 @@ impl RenderCursor {
         }
     }
 
-    pub(crate) fn edited_score(&self, score: &EventList, origins: &[EditorOrigin]) -> RenderCursor {
-        self.engine.render_routed_cursor(score, None, origins)
+    pub(crate) fn edited_score(&self, score: &EventList, origins: &[EditorOrigin],
+        placements: &[crate::compiler::EditorPlacement]) -> RenderCursor {
+        self.engine.render_scoped_cursor(score, None, origins, placements)
     }
 
     pub(crate) fn has_preset(&self, name: &str) -> bool {
@@ -1067,6 +1093,7 @@ impl RenderCursor {
             }),
             engine: self.engine.clone(),
             scheduled: self.scheduled.clone(),
+            phrases: self.phrases.reset(),
             tuning_pitch: self.tuning_pitch,
             total_samples: self.total_samples,
             position: 0,
@@ -1108,7 +1135,7 @@ impl RenderCursor {
             (None, None) => true,
             _ => false,
         };
-        if self.peak_limiter.is_some() || previous.peak_limiter.is_some() || self.monitor_mix != previous.monitor_mix || self.tuning_pitch != previous.tuning_pitch
+        if !self.phrases.is_empty() || !previous.phrases.is_empty() || self.peak_limiter.is_some() || previous.peak_limiter.is_some() || self.monitor_mix != previous.monitor_mix || self.tuning_pitch != previous.tuning_pitch
             || self.effect_settings != previous.effect_settings
             || self.ordered_effect_settings != previous.ordered_effect_settings
             || self.return_settings != previous.return_settings
@@ -1137,6 +1164,7 @@ impl RenderCursor {
         self.peak_limiter.clone_from(&saved.peak_limiter);
         self.next_note = saved.next_note;
         self.voices.clone_from(&saved.voices);
+        self.phrases.clone_from(&saved.phrases);
         self.effects.clone_from(&saved.effects);
         self.automation.clone_from(&saved.automation);
         self.track_effects.clone_from(&saved.track_effects);
@@ -1211,6 +1239,7 @@ impl RenderCursor {
             self.position = 0;
             self.next_note = 0;
             self.voices.clear();
+            self.phrases = self.phrases.reset();
             if let Some(effects) = &mut self.effects {
                 effects.clear();
             }
@@ -1305,11 +1334,26 @@ impl AudioEngine {
         self.render_routed_cursor(event_list, room, &[])
     }
 
+    pub(crate) fn register_phrase(&mut self, name: String, mut phrase: super::phrase::Engine) {
+        phrase.at_output_rate(self.sample_rate);
+        self.preset_registry.insert(name, Arc::new(RegisteredPreset::Phrase(phrase)));
+    }
+
     pub(crate) fn render_routed_cursor(
         &self,
         event_list: &EventList,
         room: Option<ReverbConfig>,
         origins: &[EditorOrigin],
+    ) -> RenderCursor {
+        self.render_scoped_cursor(event_list, room, origins, &[])
+    }
+
+    pub(crate) fn render_scoped_cursor(
+        &self,
+        event_list: &EventList,
+        room: Option<ReverbConfig>,
+        origins: &[EditorOrigin],
+        placements: &[crate::compiler::EditorPlacement],
     ) -> RenderCursor {
         // Compiled and loaded packages already validate the common clock.
         let timing =
@@ -1482,8 +1526,11 @@ impl AudioEngine {
             let ceiling = value.parse::<f64>().ok()?;
             Some(super::peak_limiter::PeakLimiter::new(self.sample_rate, ceiling))
         });
+        let phrases = PhraseSchedule::new(&scheduled, &self.preset_registry, placements,
+            60.0 * self.sample_rate / bpm, self.sample_rate);
         RenderCursor {
             peak_limiter,
+            phrases,
             engine: self.clone(),
             scheduled: scheduled.into(),
             tuning_pitch,
@@ -1538,6 +1585,7 @@ impl AudioEngine {
         }
         match instrument.preset_ref.as_ref().and_then(|name| self.preset_registry.get(name)).map(AsRef::as_ref) {
             Some(RegisteredPreset::Sampler(sampler)) => sampler.envelope.as_ref().map_or(0.1, |env| env.release),
+            Some(RegisteredPreset::Phrase(phrase)) => phrase.tail_seconds(),
             Some(RegisteredPreset::Composite(composite)) => composite.release_seconds(),
             None => instrument.release.unwrap_or(0.3),
         }
@@ -1579,6 +1627,7 @@ impl AudioEngine {
                     voice.release_sample = note.release_sample;
                     ActiveVoice::Sampler(voice)
                 }),
+                RegisteredPreset::Phrase(_) => None,
                 RegisteredPreset::Composite(composite) => {
                     let voices = composite.trigger_note(
                         midi_note, note.velocity, note.tuning_pitch, self.sample_rate,
