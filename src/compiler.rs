@@ -60,6 +60,20 @@ pub struct InstrumentConfig {
     pub resonance: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cutoff_envelope: Option<FilterEnvelope>,
+    /// Per-note pitch envelope with a signed depth in cents.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pitch_envelope: Option<ModulationEnvelope>,
+    /// Monophonic legato glide in seconds. A score also limits this to the overlap.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub glide: Option<f64>,
+    /// Add this many cutoff steps when MIDI CC1 is fully raised (24 steps per octave).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mod_wheel_cutoff: Option<f64>,
+    /// A quiet oscillator pair offset above and below the main oscillator in cents.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unison_detune: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub glide_group: Option<[usize; 2]>,
     /// High-pass cutoff in Hz.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub highpass: Option<f64>,
@@ -105,6 +119,16 @@ pub struct InstrumentConfig {
     pub chip_id: Option<usize>,
 }
 
+impl InstrumentConfig {
+    pub(crate) fn wheel_cutoff_amount(&self) -> f64 {
+        self.mod_wheel_cutoff.unwrap_or(if self.cutoff.is_some() || self.lowpass.is_some() {
+            24.0
+        } else {
+            0.0
+        })
+    }
+}
+
 impl Default for InstrumentConfig {
     fn default() -> Self {
         InstrumentConfig {
@@ -115,6 +139,11 @@ impl Default for InstrumentConfig {
             cutoff: None,
             resonance: None,
             cutoff_envelope: None,
+            pitch_envelope: None,
+            glide: None,
+            mod_wheel_cutoff: None,
+            unison_detune: None,
+            glide_group: None,
             highpass: None,
             tremolo_rate: None,
             tremolo_depth: None,
@@ -138,13 +167,15 @@ impl Default for InstrumentConfig {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
-pub struct FilterEnvelope {
+pub struct ModulationEnvelope {
     pub attack: f64,
     pub decay: f64,
     pub sustain: f64,
     pub release: f64,
     pub depth: f64,
 }
+
+pub type FilterEnvelope = ModulationEnvelope;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -261,6 +292,8 @@ pub enum EventKind {
     SetProperty { target: String, value: String },
     /// An ordered effect route owned by one call. Notes reference it by ID.
     EffectRoute { id: u32, effects: Vec<Effect> },
+    SignalBus { name: String },
+    EffectReturn { bus: String, gain: f64, effects: Vec<Effect> },
     TrackAutomation { id: usize, curves: Vec<TrackCurve> },
     /// A shared value changes at this event's playback position.
     SongWrite { property: String, value: f64 },
@@ -276,11 +309,14 @@ pub struct NoteState {
     pub effect_route: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub automation_route: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub send: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum Effect {
     Compressor(crate::dsp::compressor::CompressorSettings),
+    Sidechain { bus: String, settings: crate::dsp::compressor::CompressorSettings },
     Delay { seconds: f64, feedback: f64, mix: f64 },
     Reverb { room_size: f64, damping: f64, mix: f64 },
 }
@@ -290,7 +326,7 @@ impl Effect {
         match self {
             Self::Delay { seconds, .. } => *seconds,
             Self::Reverb { .. } => 0.5,
-            Self::Compressor(_) => 0.0,
+            Self::Compressor(_) | Self::Sidechain { .. } => 0.0,
         }
     }
 }
@@ -345,6 +381,10 @@ pub(crate) struct EditorInstrument {
     name: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     config: Option<InstrumentConfig>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    muted: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    soloed: bool,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     hits: BTreeMap<String, DrumHit>,
 }
@@ -369,6 +409,7 @@ struct ResolvedInstrument {
     config: InstrumentConfig,
     origin: Option<usize>,
     binding: Option<String>,
+    muted: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -453,6 +494,7 @@ struct CompileCtx {
     instrument_sites: HashMap<String, String>,
     instrument_counts: HashMap<String, usize>,
     instruments: Vec<EditorInstrument>,
+    solo: HashSet<String>,
     song_values: HashMap<String, f64>,
     song_instrument: Option<ResolvedInstrument>,
     track_values: Rc<HashMap<String, f64>>,
@@ -508,6 +550,7 @@ impl CompileCtx {
             instrument_sites: HashMap::new(),
             instrument_counts: HashMap::new(),
             instruments: Vec::new(),
+            solo: HashSet::new(),
             song_values: HashMap::new(),
             song_instrument: None,
             track_values: Rc::default(),
@@ -517,9 +560,25 @@ impl CompileCtx {
         }
     }
 
+    fn audible(&self, instrument: &ResolvedInstrument) -> bool {
+        !instrument.muted && (self.solo.is_empty()
+            || instrument.binding.as_ref().is_some_and(|name| self.solo.contains(name)))
+    }
+
     fn emit(&mut self, mut kind: EventKind) -> Result<(), String> {
         if let EventKind::Note { instrument, .. } = &mut kind {
             instrument.choir_vowels = None;
+            if !self.audible(&self.current_instrument) {
+                // Keep voice text and timing available to inspection without preparing sound.
+                *instrument = InstrumentConfig {
+                    waveform: "silence".into(),
+                    release: instrument.release,
+                    voice: instrument.voice,
+                    voice_id: instrument.voice_id,
+                    voice_cue: instrument.voice_cue.take(),
+                    ..InstrumentConfig::default()
+                };
+            }
         }
         if self.events.len() >= MAX_SCORE_EVENTS {
             return Err("Songwalker event count exceeds the finite score budget".into());
@@ -619,24 +678,59 @@ fn expr_to_string(expr: &Expr) -> String {
 
 /// Compile a parsed program into one validated, finite event list.
 pub fn compile(program: &Program) -> Result<EventList, String> {
-    compile_internal(program, false).map(|output| output.score)
+    compile_internal(program, false, false).map(|output| output.score)
 }
 
 pub(crate) fn compile_for_package(program: &Program) -> Result<EditorScore, String> {
-    compile_internal(program, false)
+    compile_internal(program, false, false)
 }
 
 pub(crate) fn compile_for_editor(program: &Program) -> Result<EditorScore, String> {
-    compile_internal(program, true)
+    compile_internal(program, true, false)
 }
 
-fn compile_internal(program: &Program, editor: bool) -> Result<EditorScore, String> {
+pub(crate) fn compile_without_instrument_solo(program: &Program) -> Result<EditorScore, String> {
+    compile_internal(program, true, true)
+}
+
+fn solo_bindings(program: &Program) -> Result<HashSet<String>, String> {
+    let mut declarations = program.statements.iter().filter_map(|statement| match statement {
+        Statement::Assignment { target, value, .. } if target == "song.solo" => Some(value),
+        _ => None,
+    });
+    let Some(value) = declarations.next() else { return Ok(HashSet::new()); };
+    if declarations.next().is_some() { return Err("Use one song.solo declaration".into()); }
+    let Expr::Array(names) = value else { return Err("song.solo expects a list of instrument names".into()); };
+    let aliases: HashMap<_, _> = program.statements.iter().filter_map(|statement| match statement {
+        Statement::ConstDecl { name, value: Expr::Identifier(other), .. } => Some((name, other)),
+        _ => None,
+    }).collect();
+    let mut selected = HashSet::new();
+    for item in names {
+        let Expr::Identifier(mut name) = item.clone() else {
+            return Err("song.solo expects instrument names".into());
+        };
+        let mut seen = HashSet::new();
+        while let Some(other) = aliases.get(&name) {
+            if !seen.insert(name) { return Err("Cyclic instrument alias in song.solo".into()); }
+            name = (*other).clone();
+        }
+        selected.insert(name);
+    }
+    Ok(selected)
+}
+
+fn compile_internal(program: &Program, editor: bool, ignore_instrument_solo: bool) -> Result<EditorScore, String> {
     let libraries = crate::libraries::declarations(program)?;
     let mut ctx = CompileCtx::new();
+    let solo = solo_bindings(program)?;
+    if !ignore_instrument_solo {
+        ctx.solo = solo.clone();
+    }
     ctx.placements = editor.then(Vec::new);
     if editor {
         ctx.current_instrument.origin = Some(0);
-        ctx.instruments.push(EditorInstrument { key: "default".into(), name: "Default instrument".into(), config: None, hits: BTreeMap::new() });
+        ctx.instruments.push(EditorInstrument { key: "default".into(), name: "Default instrument".into(), config: None, muted: false, soloed: false, hits: BTreeMap::new() });
     }
     let mut definitions = HashSet::new();
 
@@ -656,6 +750,9 @@ fn compile_internal(program: &Program, editor: bool) -> Result<EditorScore, Stri
     }
 
     scheduled::compile(&mut ctx, program)?;
+    if let Some(name) = solo.iter().find(|name| !ctx.consts.contains_key(*name)) {
+        return Err(format!("Unknown instrument '{name}' in song.solo"));
+    }
     ctx.events.sort_by(|a, b| a.event.time.total_cmp(&b.event.time));
     let mut events = Vec::with_capacity(ctx.events.len());
     let mut origins = Vec::new();
@@ -710,7 +807,7 @@ fn compile_statement(ctx: &mut CompileCtx, stmt: &Statement) -> Result<(), Strin
                 }
             }
             // Emit a PresetRef event if this references an external preset.
-            if let Some(ref preset_name) = instrument.config.preset_ref {
+            if let Some(preset_name) = instrument.config.preset_ref.as_ref().filter(|_| ctx.audible(&instrument)) {
                 ctx.emit(EventKind::PresetRef {
                     name: preset_name.clone(),
                 })?;
@@ -806,23 +903,33 @@ fn oscillator(ctx: &CompileCtx, argument: Option<&Expr>) -> Result<InstrumentCon
             config.waveform.clone_from(waveform);
             continue;
         }
-        if canonical == "cutoffEnvelope" {
+        if matches!(canonical, "cutoffEnvelope" | "pitchEnvelope") {
             let Expr::ObjectLit(fields) = value else {
-                return Err("cutoffEnvelope needs an object with attack, decay, sustain, release, and depth".into());
+                return Err(format!("{canonical} needs an object with attack, decay, sustain, release, and depth"));
             };
-            let mut envelope = FilterEnvelope { attack: 0.01, decay: 0.1, sustain: 0.7, release: 0.3, depth: 1.0 };
+            let mut envelope = ModulationEnvelope { attack: 0.01, decay: 0.1, sustain: 0.7, release: 0.3, depth: 1.0 };
+            if canonical == "pitchEnvelope" {
+                envelope = ModulationEnvelope { attack: 0.0, decay: 0.1, sustain: 0.0, release: 0.05, depth: 0.0 };
+            }
+            let mut seen = HashSet::new();
             for (key, expr) in fields {
-                let value = numeric_value(ctx, expr).ok_or_else(|| format!("cutoffEnvelope.{key} needs a number"))?;
+                if !seen.insert(key) {
+                    return Err(format!("Duplicate {canonical} property '{key}'"));
+                }
+                let value = numeric_value(ctx, expr).ok_or_else(|| format!("{canonical}.{key} needs a number"))?;
                 match key.as_str() {
                     "attack" => envelope.attack = value,
                     "decay" => envelope.decay = value,
                     "sustain" => envelope.sustain = value,
                     "release" => envelope.release = value,
                     "depth" => envelope.depth = value,
-                    _ => return Err(format!("Unknown cutoff envelope property '{key}'")),
+                    _ => return Err(format!("Unknown {canonical} property '{key}'")),
                 }
             }
-            config.cutoff_envelope = Some(envelope);
+            match canonical {
+                "pitchEnvelope" => config.pitch_envelope = Some(envelope),
+                _ => config.cutoff_envelope = Some(envelope),
+            }
             continue;
         }
         if canonical == "partials" {
@@ -849,6 +956,9 @@ fn oscillator(ctx: &CompileCtx, argument: Option<&Expr>) -> Result<InstrumentCon
             "lowpass" => config.lowpass = Some(value),
             "cutoff" => config.cutoff = Some(value),
             "resonance" => config.resonance = Some(value),
+            "glide" => config.glide = Some(value),
+            "modWheelCutoff" => config.mod_wheel_cutoff = Some(value),
+            "unisonDetune" => config.unison_detune = Some(value),
             "highpass" => config.highpass = Some(value),
             "tremoloRate" => config.tremolo_rate = Some(value),
             "tremoloDepth" => config.tremolo_depth = Some(value),
@@ -874,9 +984,20 @@ fn bind_instrument(
     if matches!(expr, Expr::PropertyAccess { property, .. } if property == "song.instrument") {
         return ctx.song_instrument.clone().ok_or_else(|| "No song instrument has been set".into());
     }
+    let (expr, muted) = match expr {
+        Expr::FunctionCall { function, args } if function == "Muted" => {
+            let [definition] = args.as_slice() else {
+                return Err("Muted expects one instrument definition".into());
+            };
+            (definition, true)
+        }
+        _ => (expr, false),
+    };
     let mut config = evaluate_instrument_expr(ctx, expr)?;
     let (mut key, binding) = identification();
-    let origin = (ctx.placements.is_some() || config.voice.is_some() || config.chip.is_some()).then(|| {
+    let soloed = binding.as_ref().is_some_and(|name| ctx.solo.contains(name));
+    let origin = (ctx.placements.is_some() || config.voice.is_some()
+        || config.chip.is_some() || config.glide.is_some() || config.preset_ref.is_some()).then(|| {
         let name = binding.clone();
         if name.is_none() {
             let scope = ctx.current_track_name.as_deref().unwrap_or("$song");
@@ -890,13 +1011,13 @@ fn bind_instrument(
         *ctx.instrument_ids.entry(key.clone()).or_insert_with(|| {
             let id = ctx.instruments.len();
             let name = name.or_else(|| config.preset_ref.clone()).unwrap_or_else(|| config.waveform.clone());
-            ctx.instruments.push(EditorInstrument { key, name, config: None, hits: BTreeMap::new() });
+            ctx.instruments.push(EditorInstrument { key, name, config: None, muted, soloed, hits: BTreeMap::new() });
             id
         })
     });
     if config.voice.is_some() { config.voice_id = origin; }
     if config.chip.is_some() { config.chip_id = origin; }
-    Ok(ResolvedInstrument { config, origin, binding })
+    Ok(ResolvedInstrument { config, origin, binding, muted })
 }
 
 fn voice_settings(ctx: &CompileCtx, argument: Option<&Expr>) -> Result<VocalSettings, String> {
@@ -1149,7 +1270,9 @@ fn set_drum_map(ctx: &mut CompileCtx, instrument: &str, value: &Expr) -> Result<
             }
             let preset = binding.config.preset_ref.as_ref()
                 .ok_or_else(|| format!("Voice '{voice_id}' requires a kit preset"))?;
-            ctx.kit_bindings.insert(KitBinding { preset: preset.clone(), voice_id: voice_id.clone(), midi });
+            if ctx.audible(&binding) {
+                ctx.kit_bindings.insert(KitBinding { preset: preset.clone(), voice_id: voice_id.clone(), midi });
+            }
         }
         map.insert(alias.clone(), DrumHit { note: note.clone(), midi, voice_id });
     }

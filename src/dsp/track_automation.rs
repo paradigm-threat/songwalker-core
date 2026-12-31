@@ -1,4 +1,4 @@
-use crate::compiler::{FilterEnvelope, InstrumentConfig, TrackCurve, TrackParameter};
+use crate::compiler::{InstrumentConfig, TrackCurve, TrackParameter};
 
 use super::envelope::Envelope;
 use super::filter::{BiquadFilter, FilterType};
@@ -79,14 +79,8 @@ pub(crate) struct VoiceFilter {
 
 impl VoiceFilter {
     pub fn new(rate: f64, instrument: &InstrumentConfig) -> Self {
-        let envelope = instrument.cutoff_envelope.map(|FilterEnvelope {
-            attack, decay, sustain, release, depth,
-        }| {
-            let mut envelope = Envelope::new(rate);
-            envelope.attack = attack;
-            envelope.decay = decay;
-            envelope.sustain = sustain;
-            envelope.release = release;
+        let envelope = instrument.cutoff_envelope.map(|config| {
+            let (mut envelope, depth) = Envelope::from_modulation(rate, config);
             envelope.gate_on();
             (envelope, depth)
         });
@@ -100,6 +94,12 @@ impl VoiceFilter {
             sample_rate: rate,
             smoothing: 1.0 - (-1.0 / (0.005 * rate)).exp(),
             refresh: 0,
+        }
+    }
+
+    pub(crate) fn restart(&mut self) {
+        if let Some((envelope, _)) = &mut self.envelope {
+            envelope.restart();
         }
     }
 

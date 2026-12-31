@@ -234,6 +234,18 @@ track bassline() {
 }
 ```
 
+Use `pitchEnvelope` for tuned kicks, falling subs, or a short pitch attack.
+Its ADSR times are in seconds and its signed `depth` is in cents. A zero sustain
+settles back to the written pitch. The envelope restarts for each new note and
+combines with live pitch bend.
+
+```javascript
+const kick = Oscillator({
+    type: "sine", gain: 0.85, attack: 0.002, decay: 0.23, sustain: 0, release: 0.05,
+    pitchEnvelope: { attack: 0, decay: 0.08, sustain: 0, release: 0.03, depth: 3000 }
+});
+```
+
 Pass an instrument as a track parameter when the same function deliberately plays
 different sounds in different calls. Tracks may also inherit settings from their
 caller. A finite score sets one tempo and tuning at beat zero.

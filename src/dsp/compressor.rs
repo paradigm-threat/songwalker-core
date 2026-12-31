@@ -139,8 +139,11 @@ impl Compressor {
     /// Process a stereo sample pair.
     #[inline]
     pub fn process(&mut self, left: f32, right: f32) -> (f32, f32) {
-        // Compute input level (peak of L/R)
-        let input_level = (left.abs()).max(right.abs()) as f64;
+        self.process_keyed(left, right, left.abs().max(right.abs()))
+    }
+
+    pub(crate) fn process_keyed(&mut self, left: f32, right: f32, key_peak: f32) -> (f32, f32) {
+        let input_level = f64::from(key_peak);
 
         // Envelope follower (peak detection with attack/release)
         let attack_coef = (-1.0 / (self.attack * self.sample_rate)).exp();

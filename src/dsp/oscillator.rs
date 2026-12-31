@@ -57,6 +57,12 @@ impl Oscillator {
     }
 
     fn sample_at_increment(&mut self, inc: f64) -> f64 {
+        // Fast pitch sweeps can briefly cross Nyquist on the top MIDI keys.
+        // Keep phase moving so the oscillator can return smoothly to range.
+        if inc >= 0.5 {
+            self.phase = (self.phase + inc).fract();
+            return 0.0;
+        }
         let sample = match self.waveform {
             Waveform::Sine => self.sine(),
             Waveform::Sawtooth => self.sawtooth(inc),
@@ -70,7 +76,11 @@ impl Oscillator {
             self.phase = self.phase.fract();
         }
 
-        sample
+        if inc > 0.45 && self.waveform != Waveform::Additive {
+            sample * (0.5 - inc) / 0.05
+        } else {
+            sample
+        }
     }
 
     pub(super) fn set_partials(&mut self, gains: &[f64], brightness: f64) {

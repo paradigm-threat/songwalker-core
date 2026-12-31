@@ -10,12 +10,15 @@ use super::oscillator::{Oscillator, Waveform};
 #[derive(Debug, Clone)]
 pub struct Voice {
     pub oscillator: Oscillator,
+    unison: Option<Box<[Oscillator; 2]>>,
     pub envelope: Envelope,
     /// Velocity gain [0, 1].
     pub velocity: f64,
     gain: f64,
     filters: Vec<BiquadFilter>,
     modulation: Option<Modulation>,
+    pitch_envelope: Option<(Envelope, f64)>,
+    glide: Option<(f64, f64, usize)>,
     /// Sample offset when this voice should be released (gate off).
     pub release_sample: usize,
     /// Whether this voice has been released and envelope is done.
@@ -24,7 +27,7 @@ pub struct Voice {
 
 #[derive(Debug, Clone)]
 struct Modulation {
-    lfo: Oscillator,
+    lfo: Option<Oscillator>,
     tremolo_depth: f64,
     vibrato_depth: f64,
     filter: Option<FilterModulation>,
@@ -35,6 +38,10 @@ struct FilterModulation {
     cutoff: f64,
     depth: f64,
     max_cutoff: f64,
+    wheel_depth: f64,
+    wheel_target: f64,
+    wheel_octaves: f64,
+    wheel_smoothing: f64,
     until_update: u8,
 }
 
@@ -54,11 +61,14 @@ impl Voice {
     pub fn new(sample_rate: f64) -> Self {
         Voice {
             oscillator: Oscillator::new(Waveform::Triangle, sample_rate),
+            unison: None,
             envelope: Envelope::new(sample_rate),
             velocity: 1.0,
             gain: 1.0,
             filters: Vec::new(),
             modulation: None,
+            pitch_envelope: None,
+            glide: None,
             release_sample: usize::MAX,
             finished: false,
         }
@@ -100,25 +110,44 @@ impl Voice {
         let tremolo_depth = config.tremolo_depth.unwrap_or(0.0).clamp(0.0, 1.0);
         let vibrato_depth = config.vibrato_depth.unwrap_or(0.0).clamp(0.0, 100.0);
         let filter_depth = config.filter_motion.unwrap_or(0.0).clamp(0.0, 2.0);
-        let filter = config.lowpass.filter(|_| filter_depth > 0.0).map(|cutoff| FilterModulation {
+        let wheel_depth = if config.cutoff.is_some() { 0.0 } else { config.wheel_cutoff_amount() / 24.0 };
+        let filter = config.lowpass.filter(|_| filter_depth > 0.0 || wheel_depth > 0.0).map(|cutoff| FilterModulation {
             cutoff,
             depth: filter_depth,
             max_cutoff: sample_rate * 0.45,
+            wheel_depth,
+            wheel_target: 0.0,
+            wheel_octaves: 0.0,
+            wheel_smoothing: 1.0 - (-32.0 / (0.008 * sample_rate)).exp(),
             until_update: 0,
         });
-        let modulation = (tremolo_depth > 0.0 || vibrato_depth > 0.0 || filter.is_some()).then(|| {
-            let mut lfo = Oscillator::new(Waveform::Sine, sample_rate);
-            lfo.frequency = config.tremolo_rate.unwrap_or(1.0);
-            Modulation { lfo, tremolo_depth, vibrato_depth, filter }
+        let lfo = (tremolo_depth > 0.0 || vibrato_depth > 0.0 || filter_depth > 0.0).then(|| {
+            let mut oscillator = Oscillator::new(Waveform::Sine, sample_rate);
+            oscillator.frequency = config.tremolo_rate.unwrap_or(1.0);
+            oscillator
+        });
+        let modulation = (lfo.is_some() || filter.is_some())
+            .then_some(Modulation { lfo, tremolo_depth, vibrato_depth, filter });
+
+        let unison = config.unison_detune.filter(|spread| *spread > 0.0).map(|spread| {
+            Box::new([-spread, spread].map(|offset| {
+                let mut oscillator = osc.clone();
+                oscillator.detune += offset;
+                oscillator
+            }))
         });
 
         Voice {
             oscillator: osc,
+            unison,
             envelope: env,
             velocity: 1.0,
             gain: config.mixer.unwrap_or(1.0).clamp(0.0, 1.0),
             filters,
             modulation,
+            pitch_envelope: config.pitch_envelope.filter(|env| env.depth != 0.0)
+                .map(|env| Envelope::from_modulation(sample_rate, env)),
+            glide: None,
             release_sample: usize::MAX,
             finished: false,
         }
@@ -127,12 +156,18 @@ impl Voice {
     /// Start playing a note.
     pub fn note_on(&mut self, frequency: f64, velocity: f64) {
         self.oscillator.frequency = frequency;
+        self.glide = None;
         self.oscillator.reset();
+        if let Some(oscillators) = &mut self.unison {
+            for oscillator in oscillators.iter_mut() {
+                oscillator.reset();
+            }
+        }
         for filter in &mut self.filters {
             filter.reset();
         }
         if let Some(modulation) = &mut self.modulation {
-            modulation.lfo.reset();
+            if let Some(lfo) = &mut modulation.lfo { lfo.reset(); }
             if let Some(filter) = &mut modulation.filter {
                 filter.until_update = 0;
             }
@@ -140,11 +175,29 @@ impl Voice {
         self.velocity = velocity;
         self.finished = false;
         self.envelope.gate_on();
+        if let Some((envelope, _)) = &mut self.pitch_envelope {
+            envelope.restart();
+        }
+    }
+
+    pub(crate) fn set_mod_wheel(&mut self, amount: f64) {
+        if let Some(filter) = self.modulation.as_mut().and_then(|modulation| modulation.filter.as_mut()) {
+            filter.wheel_target = amount * filter.wheel_depth;
+        }
+    }
+
+    /// Change pitch in equal steps in log-frequency, preserving phase and envelope.
+    pub(crate) fn slide_to(&mut self, frequency: f64, frames: usize) {
+        let ratio = (frequency / self.oscillator.frequency).powf(1.0 / frames.max(1) as f64);
+        self.glide = Some((frequency, ratio, frames.max(1)));
     }
 
     /// Release the note.
     pub fn note_off(&mut self) {
         self.envelope.gate_off();
+        if let Some((envelope, _)) = &mut self.pitch_envelope {
+            envelope.gate_off();
+        }
     }
 
     /// Generate the next sample.
@@ -157,13 +210,25 @@ impl Voice {
             return 0.0;
         }
 
-        let (osc, level) = if let Some(modulation) = &mut self.modulation {
-            let phase = modulation.lfo.next_sample();
+        if let Some((target, ratio, remaining)) = self.glide {
+            if remaining == 1 {
+                self.oscillator.frequency = target;
+                self.glide = None;
+            } else {
+                self.oscillator.frequency *= ratio;
+                self.glide = Some((target, ratio, remaining - 1));
+            }
+        }
+        let cents = cents + self.pitch_envelope.as_mut()
+            .map_or(0.0, |(envelope, depth)| envelope.next_sample() * *depth);
+        let (cents, level) = if let Some(modulation) = &mut self.modulation {
+            let phase = modulation.lfo.as_mut().map_or(0.0, Oscillator::next_sample);
             if let (Some(sweep), Some(lowpass)) = (&mut modulation.filter, self.filters.last_mut()) {
                 // The low-pass is last in the chain. Rate-limit coefficient updates
                 // and keep the update phase in the voice's seek/checkpoint state.
                 if sweep.until_update == 0 {
-                    let cutoff = (sweep.cutoff * (phase * sweep.depth).exp2())
+                    sweep.wheel_octaves += (sweep.wheel_target - sweep.wheel_octaves) * sweep.wheel_smoothing;
+                    let cutoff = (sweep.cutoff * (phase * sweep.depth + sweep.wheel_octaves).exp2())
                         .clamp(20.0, sweep.max_cutoff.max(20.0));
                     lowpass.set_frequency(cutoff);
                     sweep.until_update = 31;
@@ -171,17 +236,21 @@ impl Voice {
                     sweep.until_update -= 1;
                 }
             }
-            let osc = if modulation.vibrato_depth > 0.0 || cents != 0.0 {
-                self.oscillator.next_sample_with_vibrato(phase * modulation.vibrato_depth + cents)
-            } else {
-                self.oscillator.next_sample()
-            };
-            (osc, 1.0 - modulation.tremolo_depth * (1.0 - phase) * 0.5)
-        } else if cents != 0.0 {
-            (self.oscillator.next_sample_with_vibrato(cents), 1.0)
+            (cents + phase * modulation.vibrato_depth, 1.0 - modulation.tremolo_depth * (1.0 - phase) * 0.5)
         } else {
-            (self.oscillator.next_sample(), 1.0)
+            (cents, 1.0)
         };
+        let mut osc = if cents == 0.0 { self.oscillator.next_sample() } else {
+            self.oscillator.next_sample_with_vibrato(cents)
+        };
+        if let Some(oscillators) = &mut self.unison {
+            // Keep most of the signal on the tuned centre oscillator.
+            osc *= 0.66;
+            for oscillator in oscillators.iter_mut() {
+                oscillator.frequency = self.oscillator.frequency;
+                osc += 0.17 * oscillator.next_sample_with_vibrato(cents);
+            }
+        }
         let env = self.envelope.next_sample();
 
         if self.envelope.is_finished() {
@@ -201,6 +270,37 @@ impl Voice {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pitch_drop_reaches_the_played_note_and_restarts_consistently() {
+        let song = r#"
+            const kick = Oscillator({
+                type: "sine", attack: 0, decay: 0, sustain: 1,
+                pitchEnvelope: { attack: 0, decay: 0.1, sustain: 0, release: 0.02, depth: 2400 }
+            });
+            hit();
+            track hit() {
+                track.instrument = kick;
+                A1@1 1
+            }
+        "#;
+        let package = crate::package::SongPackage::compile(song).unwrap();
+        assert!(crate::package::SongPackage::compile(&song.replace("2400", "4900")).is_err());
+        let instrument = package.score().events.iter().find_map(|event| match &event.kind {
+            crate::compiler::EventKind::Note { instrument, .. } => Some(instrument),
+            _ => None,
+        }).unwrap();
+        let mut voice = Voice::with_config(8_000.0, instrument);
+        voice.note_on(50.0, 1.0);
+        let onset: Vec<_> = (0..160).map(|_| voice.next_sample()).collect();
+        for _ in 0..800 { voice.next_sample(); }
+        let body: Vec<_> = (0..800).map(|_| voice.next_sample()).collect();
+        let crossings = |samples: &[f64]| samples.windows(2).filter(|w| w[0] <= 0.0 && w[1] > 0.0).count();
+        assert!(crossings(&onset) >= 3, "The attack should start well above 50 Hz");
+        assert_eq!(crossings(&body), 5, "The body should settle at the played note");
+        voice.note_on(50.0, 1.0);
+        assert_eq!(onset, (0..160).map(|_| voice.next_sample()).collect::<Vec<_>>());
+    }
 
     #[test]
     fn voice_produces_sound() {
