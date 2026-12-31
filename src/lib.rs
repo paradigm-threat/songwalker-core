@@ -9,6 +9,7 @@ pub mod error;
 pub mod instrument_editor;
 pub mod lexer;
 pub mod libraries;
+pub mod midi;
 pub mod package;
 pub mod parser;
 pub mod preset;
@@ -201,6 +202,32 @@ impl SongDocument {
     }
 }
 
+/// Standard MIDI File conversion uses the same Rust compiler as playback.
+#[wasm_bindgen]
+pub fn import_midi_file(bytes: &[u8]) -> Result<String, JsValue> {
+    let imported = midi::import(bytes).map_err(|error| JsValue::from_str(&error))?;
+    serde_json::to_string(&imported).map_err(|error| JsValue::from_str(&error.to_string()))
+}
+
+#[wasm_bindgen]
+pub struct ExportedMidi(midi::Export);
+
+#[wasm_bindgen]
+impl ExportedMidi {
+    pub fn bytes(&self) -> Vec<u8> {
+        self.0.bytes.clone()
+    }
+
+    pub fn warnings(&self) -> Vec<String> {
+        self.0.warnings.clone()
+    }
+}
+
+#[wasm_bindgen]
+pub fn export_midi_file(source: &str) -> Result<ExportedMidi, JsValue> {
+    midi::export(source).map(ExportedMidi).map_err(|error| JsValue::from_str(&error))
+}
+
 /// Measure local PCM WAV data at its encoded sample rate.
 #[wasm_bindgen]
 pub fn quality_wav(bytes: &[u8], seconds: u32) -> Result<String, JsValue> {
@@ -349,6 +376,8 @@ struct WasmLoadedZone {
     loop_start: Option<u64>,
     #[serde(rename = "loopEnd")]
     loop_end: Option<u64>,
+    #[serde(default, rename = "velocityRange")]
+    velocity_range: Option<preset::VelocityRange>,
     /// Mono f32 PCM samples, decoded on the JS side.
     samples: Vec<f32>,
 }
@@ -434,7 +463,7 @@ struct WasmLoadedPreset {
 }
 
 /// Build a sampler from zones.
-fn build_sampler_from_zones(zones: &[WasmLoadedZone], is_drum_kit: bool) -> dsp::sampler::Sampler {
+fn build_sampler_from_zones(zones: &[WasmLoadedZone], is_drum_kit: bool) -> Result<dsp::sampler::Sampler, String> {
     let loaded_zones = zones.iter().map(|z| {
         let buffer = dsp::sampler::SampleBuffer::from_f32(&z.samples, z.sample_rate);
         dsp::sampler::LoadedZone {
@@ -449,21 +478,23 @@ fn build_sampler_from_zones(zones: &[WasmLoadedZone], is_drum_kit: bool) -> dsp:
             buffer,
         }
     }).collect();
-    dsp::sampler::Sampler::new(loaded_zones, is_drum_kit)
+    let mut sampler = dsp::sampler::Sampler::new(loaded_zones, is_drum_kit);
+    sampler.set_velocity_ranges(zones.iter().map(|zone| zone.velocity_range).collect())?;
+    Ok(sampler)
 }
 
 /// Build a composite child from the WASM data.
-fn build_composite_child(child: &WasmLoadedChild) -> dsp::composite::CompositeChild {
-    match child {
+fn build_composite_child(child: &WasmLoadedChild) -> Result<dsp::composite::CompositeChild, String> {
+    Ok(match child {
         WasmLoadedChild::Sampler { zones, is_drum_kit, envelope } => {
-            let mut sampler = build_sampler_from_zones(zones, *is_drum_kit);
+            let mut sampler = build_sampler_from_zones(zones, *is_drum_kit)?;
             sampler.envelope = envelope.clone();
             dsp::composite::CompositeChild::Sampler(sampler)
         }
         WasmLoadedChild::Composite { mode, children, mix_levels, split_points } => {
             dsp::composite::CompositeChild::Composite(Box::new(build_composite(
                 mode, children, mix_levels.clone(), split_points.clone(),
-            )))
+            )?))
         }
         WasmLoadedChild::Oscillator {
             waveform,
@@ -499,7 +530,7 @@ fn build_composite_child(child: &WasmLoadedChild) -> dsp::composite::CompositeCh
             release: *release,
             ..Default::default()
         }),
-    }
+    })
 }
 
 fn build_composite(
@@ -507,28 +538,28 @@ fn build_composite(
     children: &[WasmLoadedChild],
     mix_levels: Option<Vec<f64>>,
     split_points: Option<Vec<u8>>,
-) -> dsp::composite::CompositeInstrument {
-    let children = children.iter().map(build_composite_child).collect();
-    match mode {
+) -> Result<dsp::composite::CompositeInstrument, String> {
+    let children = children.iter().map(build_composite_child).collect::<Result<_, _>>()?;
+    Ok(match mode {
         "split" => dsp::composite::CompositeInstrument::new_split(children, split_points),
         // Existing packages use the legacy layer behavior for chain presets.
         "chain" => dsp::composite::CompositeInstrument::new_layer(children, None),
         _ => dsp::composite::CompositeInstrument::new_layer(children, mix_levels),
-    }
+    })
 }
 
 /// Build a preset (sampler or composite) from the WASM-transferred data.
-fn build_preset(preset: &WasmLoadedPreset) -> dsp::engine::RegisteredPreset {
-    if preset.preset_type.as_deref() == Some("composite") || !preset.children.is_empty() {
+fn build_preset(preset: &WasmLoadedPreset) -> Result<dsp::engine::RegisteredPreset, String> {
+    Ok(if preset.preset_type.as_deref() == Some("composite") || !preset.children.is_empty() {
         dsp::engine::RegisteredPreset::Composite(build_composite(
             preset.mode.as_deref().unwrap_or("layer"),
             &preset.children,
             preset.mix_levels.clone(),
             preset.split_points.clone(),
-        ))
+        )?)
     } else {
-        dsp::engine::RegisteredPreset::Sampler(build_sampler_from_zones(&preset.zones, preset.is_drum_kit))
-    }
+        dsp::engine::RegisteredPreset::Sampler(build_sampler_from_zones(&preset.zones, preset.is_drum_kit)?)
+    })
 }
 
 fn registered_engine(
@@ -553,7 +584,7 @@ fn registered_engine(
         if !loaded.insert(preset.name.clone()) {
             return Err(JsValue::from_str("Duplicate loaded preset"));
         }
-        match build_preset(&preset) {
+        match build_preset(&preset).map_err(|error| JsValue::from_str(&error))? {
             dsp::engine::RegisteredPreset::Sampler(sampler) => {
                 engine.register_preset(preset.name, sampler)
             }

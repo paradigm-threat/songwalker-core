@@ -185,7 +185,7 @@ pub struct SampleZone {
     /// MIDI key range this zone covers.
     #[serde(rename = "keyRange")]
     pub key_range: KeyRange,
-    /// Optional velocity range for velocity layers (future use).
+    /// Optional inclusive MIDI velocity range for this layer.
     #[serde(default, skip_serializing_if = "Option::is_none", rename = "velocityRange")]
     pub velocity_range: Option<VelocityRange>,
     /// Pitch information for this zone's sample.
@@ -206,10 +206,21 @@ pub struct KeyRange {
     pub high: u8,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 pub struct VelocityRange {
     pub low: u8,
     pub high: u8,
+}
+
+impl VelocityRange {
+    pub(crate) fn is_valid(self) -> bool {
+        self.low <= self.high && self.high <= 127
+    }
+
+    pub(crate) fn contains(self, velocity: f64) -> bool {
+        let midi = (velocity.clamp(0.0, 1.0) * 127.0).round() as u8;
+        (self.low..=self.high).contains(&midi)
+    }
 }
 
 /// Pitch information for a sample zone.

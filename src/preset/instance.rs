@@ -30,14 +30,13 @@ impl PresetInstance {
 
     /// Find the best matching zone, returning its index and a reference.
     pub fn find_zone_indexed(&self, note: u8, velocity: f32) -> Option<(usize, &LoadedZone)> {
-        let vel_u8 = (velocity * 127.0) as u8;
         self.zones.iter().enumerate().find(|(_, z)| {
             note >= z.zone.key_range.low
                 && note <= z.zone.key_range.high
                 && z.zone
                     .velocity_range
                     .as_ref()
-                    .map_or(true, |vr| vel_u8 >= vr.low && vel_u8 <= vr.high)
+                    .is_none_or(|range| range.contains(f64::from(velocity)))
         })
     }
 }

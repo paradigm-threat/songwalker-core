@@ -113,15 +113,30 @@ pub struct Sampler {
     pub zones: Vec<LoadedZone>,
     pub is_drum_kit: bool,
     pub envelope: Option<ADSRConfig>,
+    velocity_ranges: Vec<Option<crate::preset::VelocityRange>>,
 }
 
 impl Sampler {
     pub fn new(zones: Vec<LoadedZone>, is_drum_kit: bool) -> Self {
-        Sampler { zones, is_drum_kit, envelope: None }
+        Sampler { zones, is_drum_kit, envelope: None, velocity_ranges: Vec::new() }
+    }
+
+    /// Associate optional inclusive velocity bounds with zones in preset order.
+    /// Unspecified ranges match all velocities.
+    pub fn set_velocity_ranges(&mut self, ranges: Vec<Option<crate::preset::VelocityRange>>) -> Result<(), String> {
+        if ranges.len() != self.zones.len() || ranges.iter().flatten().any(|range| !range.is_valid()) {
+            return Err("Each sampler zone needs a valid velocity range from 0 through 127".into());
+        }
+        self.velocity_ranges = ranges;
+        Ok(())
     }
 
     pub fn start_voice(&self, midi: u8, velocity: f64, tuning: f64, rate: f64) -> Option<SamplerVoice> {
-        let mut voice = SamplerVoice::new(self.find_zone(midi)?, midi, velocity, tuning, rate);
+        let zone = self.zones.iter().enumerate().find(|(index, zone)| {
+            zone.contains_note(midi) && self.velocity_ranges.get(*index).and_then(|range| *range)
+                .is_none_or(|range| range.contains(velocity))
+        })?.1;
+        let mut voice = SamplerVoice::new(zone, midi, velocity, tuning, rate);
         if let Some(envelope) = &self.envelope {
             voice.envelope.attack = envelope.attack;
             voice.envelope.decay = envelope.decay;
@@ -448,6 +463,29 @@ mod tests {
         assert!(zone.contains_note(60));
         assert!(zone.contains_note(0));
         assert!(zone.contains_note(127));
+    }
+
+    #[test]
+    fn sampler_selects_velocity_layers_at_the_boundary() {
+        use crate::preset::VelocityRange;
+
+        let mut quiet = make_test_zone();
+        quiet.buffer = SampleBuffer::new(vec![0.25; 2048], quiet.sample_rate);
+        let mut hard = quiet.clone();
+        hard.buffer = SampleBuffer::new(vec![-0.25; 2048], hard.sample_rate);
+        let mut sampler = Sampler::new(vec![quiet, hard], false);
+        sampler.set_velocity_ranges(vec![
+            Some(VelocityRange { low: 8, high: 63 }),
+            Some(VelocityRange { low: 64, high: 127 }),
+        ]).unwrap();
+        let add = |velocity: u8| {
+            let mut voice = sampler.start_voice(69, f64::from(velocity)/127.0, 440.0, 44100.0).unwrap();
+            (0..512).map(|_| voice.next_sample()).sum::<f64>()
+        };
+        assert!(add(63) > 0.0);
+        assert!(add(64) < 0.0);
+        assert!(sampler.start_voice(69, 1.0/127.0, 440.0, 44100.0).is_none());
+        assert!(sampler.set_velocity_ranges(vec![None, Some(VelocityRange { low: 90, high: 50 })]).is_err());
     }
 
     #[test]
