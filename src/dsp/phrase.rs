@@ -2,6 +2,16 @@ use std::sync::Arc;
 
 const RATE: usize = 22_050;
 
+#[derive(Clone, Copy, Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum AutoTune {
+    #[default]
+    Legacy,
+    Off,
+    HalfStep,
+    QuarterStep,
+}
+
 #[derive(Clone, Copy, Debug, Deserialize)]
 pub(crate) struct PitchFrame {
     pub at: f64,
@@ -26,6 +36,14 @@ pub(crate) struct Config {
     pub follow_source_clock: bool,
     pub restart_on_note: bool,
     pub loop_source: bool,
+    #[serde(default)]
+    pub auto_tune: AutoTune,
+    #[serde(default)]
+    pub pitch_offset_cents: f32,
+    #[serde(default)]
+    pub retune_ms: Option<f32>,
+    #[serde(default)]
+    pub unpitched_root: Option<u8>,
     pub correction: f32,
     pub expression: f32,
     pub tuning: f32,
@@ -47,6 +65,7 @@ struct Grain {
 struct Voice {
     pitch: u8,
     current_hz: f32,
+    source_octaves: Option<f32>,
     velocity: f32,
     gain: f32,
     released: bool,
@@ -60,6 +79,7 @@ impl Voice {
         Self {
             pitch,
             current_hz: hz,
+            source_octaves: None,
             velocity,
             gain: 0.0,
             released: false,
@@ -176,8 +196,37 @@ fn read(samples: &[f32], index: f64, looping: bool) -> f32 {
     samples[start] + (samples[end] - samples[start]) * fraction
 }
 
-fn frequency(pitch: u8, tuning: f32) -> f32 {
-    tuning * 2.0_f32.powf((f32::from(pitch) - 69.0) / 12.0)
+impl Config {
+    fn target_frequency(&self, pitch: u8) -> f32 {
+        let offset = match self.auto_tune {
+            AutoTune::QuarterStep => (self.pitch_offset_cents / 50.0).round() * 50.0,
+            AutoTune::HalfStep => (self.pitch_offset_cents / 100.0).round() * 100.0,
+            AutoTune::Legacy | AutoTune::Off => 0.0,
+        };
+        self.tuning * 2.0_f32.powf((f32::from(pitch) - 69.0 + offset / 100.0) / 12.0)
+    }
+
+    fn pitch_ratio(&self, voice: &mut Voice, source: f32, reference: f32, retune: f32) -> f32 {
+        let octaves = match self.auto_tune {
+            AutoTune::Off => 0.0,
+            AutoTune::HalfStep | AutoTune::QuarterStep => {
+                let measured = source.log2();
+                if self.retune_ms.is_some() {
+                    let intended = measured - self.expression * (source / reference).log2();
+                    let previous = voice.source_octaves.get_or_insert(intended);
+                    *previous += (intended - *previous) * retune;
+                    (voice.current_hz.log2() - *previous) * self.correction
+                } else {
+                    voice.current_hz.log2() - measured
+                }
+            }
+            AutoTune::Legacy => {
+                ((voice.current_hz / source).log2() + self.expression * (source / reference).log2())
+                    * self.correction
+            }
+        };
+        octaves.clamp(-1.5, 1.5).exp2()
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -204,6 +253,9 @@ impl Engine {
             && (0.0..=300.0).contains(&config.release_ms)
             && (0.5..=2.0).contains(&config.speed)
             && (380.0..=480.0).contains(&config.tuning)
+            && (-100.0..=100.0).contains(&config.pitch_offset_cents)
+            && config.retune_ms.is_none_or(|ms| (0.0..=300.0).contains(&ms))
+            && config.unpitched_root.is_none_or(|root| root <= 127)
             && [
                 config.correction,
                 config.expression,
@@ -325,7 +377,7 @@ impl Engine {
                 }
                 self.voices.push(Voice::new(
                     pitch,
-                    frequency(pitch, self.config.tuning),
+                    self.config.target_frequency(pitch),
                     velocity,
                 ));
             }
@@ -388,6 +440,8 @@ impl Engine {
         } else {
             1.0 - (-3_000.0 / (self.config.slide_ms * self.output_rate as f32)).exp()
         };
+        let retune = self.config.retune_ms.filter(|ms| *ms > 0.0)
+            .map_or(1.0, |ms| 1.0 - (-3_000.0 / (ms * self.output_rate as f32)).exp());
         let attack = 1.0 / (self.config.attack_ms * self.output_rate as f32 / 1000.0).max(1.0);
         let release = 1.0 / (self.config.release_ms * self.output_rate as f32 / 1000.0).max(1.0);
         let source_step = RATE as f64 / self.output_rate * f64::from(self.config.speed);
@@ -406,7 +460,7 @@ impl Engine {
             let reference = self.reference[frame];
             let normalization = (self.voices.len() as f32).sqrt().recip();
             for voice in &mut self.voices {
-                let target = frequency(voice.pitch, self.config.tuning);
+                let target = self.config.target_frequency(voice.pitch);
                 let coefficient = voice.slide_ms.map_or(slide, |time| {
                     if time == 0.0 {
                         1.0
@@ -416,13 +470,14 @@ impl Engine {
                 });
                 voice.current_hz += (target - voice.current_hz) * coefficient;
                 let mut unvoiced = 1.0;
-                let ratio = if hz > 0.0 && reference > 0.0 {
-                    ((voice.current_hz / hz).log2()
-                        + self.config.expression * (hz / reference).log2())
-                    .mul_add(self.config.correction, 0.0)
-                    .clamp(-1.5, 1.5)
-                    .exp2()
+                let ratio = if let Some(root) = self.config.unpitched_root {
+                    // Raw fallback: the original recording is mapped to one explicit key.
+                    voice.source_octaves = None;
+                    (voice.current_hz / self.config.target_frequency(root)).clamp(0.354, 2.828)
+                } else if hz > 0.0 && reference > 0.0 {
+                    self.config.pitch_ratio(voice, hz, reference, retune)
                 } else {
+                    voice.source_octaves = None;
                     unvoiced = self.config.unvoiced_gain;
                     1.0
                 };
@@ -473,6 +528,10 @@ mod tests {
                 follow_source_clock: false,
                 restart_on_note,
                 loop_source: false,
+                auto_tune: AutoTune::Legacy,
+                pitch_offset_cents: 0.0,
+                retune_ms: None,
+                unpitched_root: None,
                 correction: 1.0,
                 expression: 1.0,
                 tuning: 440.0,
@@ -484,6 +543,60 @@ mod tests {
             },
         )
         .unwrap()
+    }
+
+    #[test]
+    fn auto_tune_corrects_the_measured_source_to_the_triggered_note() {
+        let source_hz = 449.0;
+        for (mode, offset, expected) in [
+            (AutoTune::Off, 0.0, source_hz),
+            (AutoTune::HalfStep, 0.0, 440.0),
+            (AutoTune::QuarterStep, 50.0, 440.0 * 2.0_f32.powf(1.0 / 24.0)),
+        ] {
+            let mut config = engine(1, false).config;
+            config.auto_tune = mode;
+            config.pitch_offset_cents = offset;
+            let source = (0..RATE).map(|i|
+                (i as f32 * source_hz * std::f32::consts::TAU / RATE as f32).sin()
+            ).collect();
+            let mut phrase = Engine::new(source,
+                vec![PitchFrame { at: 0.0, hz: source_hz, reference_hz: None }], config).unwrap();
+            phrase.note_on(69, 1.0);
+            let mut audio = vec![0.0; RATE / 2];
+            phrase.render(&mut audio);
+            let measured = measure_pitch(&audio[RATE / 10..]);
+            assert!((measured - expected).abs() < 4.0, "{mode:?}: got {measured} Hz, expected {expected} Hz");
+        }
+    }
+
+    #[test]
+    fn natural_correction_keeps_some_vibrato_and_bends() {
+        let mut phrase = engine(1, false);
+        phrase.config.auto_tune = AutoTune::HalfStep;
+        phrase.config.retune_ms = Some(65.0);
+        phrase.config.correction = 0.85;
+        phrase.config.expression = 0.75;
+        let reference = 452.0;
+        let lower = 447.0;
+        let upper = 457.0;
+        let correction_pitch = |source| {
+            let mut voice = Voice::new(69, 440.0, 1.0);
+            source * phrase.config.pitch_ratio(&mut voice, source, reference, 1.0)
+        };
+        let low = correction_pitch(lower);
+        let high = correction_pitch(upper);
+        assert!(low < 440.0 && high > 440.0);
+        assert!(high - low < upper - lower);
+        assert!((correction_pitch(reference) - 440.0).abs() < 3.0);
+    }
+
+    fn measure_pitch(samples: &[f32]) -> f32 {
+        let mut crossings = samples.windows(2).enumerate().filter_map(|(i, w)|
+            (w[0] <= 0.0 && w[1] > 0.0).then_some(i as f32 - w[0] / (w[1] - w[0]))
+        );
+        let first = crossings.next().expect("audible output");
+        let (count, last) = crossings.fold((0, first), |(count, _), at| (count + 1, at));
+        RATE as f32 * count as f32 / (last - first)
     }
 
     #[test]

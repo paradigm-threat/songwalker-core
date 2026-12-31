@@ -222,6 +222,7 @@ mod tests {
     fn repeated_parallel_calls_copy_root_position_and_advance_independently() {
         let mut source = Engine::new(vec![0.3; 22_050], vec![PitchFrame { at: 0.0, hz: 440.0, reference_hz: None }], Config {
             polyphony: 1, slide_ms: 25.0, overlap_slide: false, follow_source_clock: false, restart_on_note: false, loop_source: false,
+            auto_tune: Default::default(), pitch_offset_cents: 0.0, retune_ms: None, unpitched_root: None,
             correction: 1.0, expression: 1.0, tuning: 440.0, unvoiced_gain: 1.0, speed: 1.0,
             attack_ms: 0.0, release_ms: 0.0, velocity_response: 0.0,
         }).unwrap();
