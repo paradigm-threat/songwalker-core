@@ -117,6 +117,41 @@ pub struct InstrumentConfig {
     pub chip: Option<crate::chip::ChipSettings>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub chip_id: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub composite: Option<InlineComposite>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trigger_alias: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub precursor_ms: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub precursor_gain: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lookahead_seconds: Option<f64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InlineComposite {
+    pub routes: Vec<crate::dsp::composite::NoteRoute>,
+    pub children: Vec<InstrumentConfig>,
+}
+
+impl InstrumentConfig {
+    pub(crate) fn preset_dependencies(&self, names: &mut Vec<String>) {
+        if let Some(name) = &self.preset_ref { names.push(name.clone()); }
+        if let Some(composite) = &self.composite {
+            for child in &composite.children { child.preset_dependencies(names); }
+        }
+    }
+
+    fn for_trigger(&self, alias: Option<&str>, lookahead: Option<f64>) -> Self {
+        let mut instrument = self.clone();
+        instrument.lookahead_seconds = lookahead;
+        if self.composite.is_some() || self.preset_ref.is_some() {
+            instrument.trigger_alias = alias.map(str::to_owned);
+        }
+        instrument
+    }
 }
 
 impl InstrumentConfig {
@@ -162,6 +197,11 @@ impl Default for InstrumentConfig {
             voice_cue: None,
             chip: None,
             chip_id: None,
+            composite: None,
+            trigger_alias: None,
+            precursor_ms: None,
+            precursor_gain: None,
+            lookahead_seconds: None,
         }
     }
 }
@@ -965,6 +1005,8 @@ fn oscillator(ctx: &CompileCtx, argument: Option<&Expr>) -> Result<InstrumentCon
             "vibratoDepth" => config.vibrato_depth = Some(value),
             "filterMotion" => config.filter_motion = Some(value),
             "brightness" => config.brightness = Some(value),
+            "precursorMs" => config.precursor_ms = Some(value),
+            "precursorGain" => config.precursor_gain = Some(value),
             _ => return Err(format!("Unknown oscillator property '{key}'")),
         }
     }
@@ -1173,10 +1215,68 @@ fn choir_instrument(argument: &Expr) -> Result<InstrumentConfig, String> {
     })
 }
 
+fn composite_instrument(ctx: &CompileCtx, argument: &Expr) -> Result<InstrumentConfig, String> {
+    use crate::dsp::composite::NoteRoute;
+    let Expr::Array(entries) = argument else {
+        return Err("Composite expects an array of child routes".into());
+    };
+    if !(1..=8).contains(&entries.len()) {
+        return Err("Composite needs 1 to 8 child routes".into());
+    }
+    let mut graph = InlineComposite { routes: Vec::new(), children: Vec::new() };
+    for entry in entries {
+        let Expr::ObjectLit(fields) = entry else { return Err("Composite child route needs an object".into()); };
+        let mut route = NoteRoute::default();
+        let mut child = None;
+        let mut seen = HashSet::new();
+        let mut has_range = false;
+        for (name, value) in fields {
+            if !seen.insert(name) { return Err(format!("Duplicate composite route field '{name}'")); }
+            match name.as_str() {
+                "instrument" => {
+                    child = Some(match value {
+                        Expr::Identifier(name) => ctx.param_bindings.get(name).or_else(|| ctx.consts.get(name))
+                            .filter(|instrument| !instrument.muted)
+                            .map(|instrument| instrument.config.clone())
+                            .ok_or_else(|| format!("Unknown or muted composite child '{name}'"))?,
+                        _ => evaluate_instrument_expr(ctx, value)?,
+                    });
+                }
+                "low" | "high" => {
+                    let pitch = require_pitch(ctx, value)? as u8;
+                    if name == "low" { route.low = pitch; } else { route.high = pitch; }
+                    has_range = true;
+                }
+                "gain" => route.gain = numeric_value(ctx, value).ok_or("Composite route gain needs a number")?,
+                "aliases" => {
+                    let Expr::Array(names) = value else { return Err("Route aliases need an array of strings".into()); };
+                    for name in names {
+                        let Expr::StringLit(name) = name else { return Err("Route aliases need quoted names".into()); };
+                        route.aliases.push(name.clone());
+                    }
+                    if route.aliases.is_empty() { return Err("A named route needs at least one alias".into()); }
+                }
+                _ => return Err(format!("Unknown composite route field '{name}'")),
+            }
+        }
+        if has_range && !route.aliases.is_empty() {
+            return Err("Set a pitched range or named aliases on each child route".into());
+        }
+        graph.routes.push(route);
+        graph.children.push(child.ok_or("Composite route needs an instrument")?);
+    }
+    let config = InstrumentConfig { composite: Some(graph), ..Default::default() };
+    crate::package::validate_instrument(&config)?;
+    Ok(config)
+}
+
 fn evaluate_instrument_expr(ctx: &CompileCtx, expr: &Expr) -> Result<InstrumentConfig, String> {
     match expr {
         Expr::FunctionCall { function, args } if function == "Oscillator" && args.len() <= 1 => {
             oscillator(ctx, args.first())
+        }
+        Expr::FunctionCall { function, args } if function == "Composite" && args.len() == 1 => {
+            composite_instrument(ctx, &args[0])
         }
         Expr::FunctionCall { function, args } if function == "Choir" && args.len() == 1 => {
             choir_instrument(&args[0])
@@ -1419,7 +1519,7 @@ fn compile_track_statement(ctx: &mut CompileCtx, stmt: &TrackStatement) -> Resul
                 pitch,
                 velocity: vel,
                 gate: audible,
-                instrument: ctx.current_instrument.config.clone(),
+                instrument: ctx.current_instrument.config.for_trigger(alias.as_deref(), ctx.track_values.get("track.lookaheadSeconds").copied()),
                 source_start: *span_start,
                 source_end: *span_end,
                 state: None,
@@ -1476,7 +1576,7 @@ fn compile_track_statement(ctx: &mut CompileCtx, stmt: &TrackStatement) -> Resul
                     pitch,
                     velocity: note.velocity.or(*velocity).unwrap_or(100.0),
                     gate: note_dur,
-                    instrument: ctx.current_instrument.config.clone(),
+                    instrument: ctx.current_instrument.config.for_trigger(alias.as_deref(), ctx.track_values.get("track.lookaheadSeconds").copied()),
                     source_start: *span_start,
                     source_end: *span_end,
                     state: None,

@@ -617,6 +617,11 @@ impl<'a> Timeline<'a> {
                 call.state.tuning = number(ctx, target, value, 100.0, 1000.0)?;
                 Ok(())
             }
+            "track.lookaheadSeconds" => {
+                let value = number(ctx, target, value, 0.0, 5.0)?;
+                Rc::make_mut(&mut call.state.values).insert(target.to_owned(), value);
+                Ok(())
+            }
             "track.cutoff" | "track.resonance" => {
                 let value = number(ctx, target, value, 0.0, 127.0)?;
                 Rc::make_mut(&mut call.state.values).insert(target.to_owned(), value);
@@ -667,6 +672,21 @@ impl<'a> Timeline<'a> {
                 }
                 let value = number(ctx, property, value, min, max)?;
                 ctx.emit(EventKind::SetProperty { target: property.to_owned(), value: value.to_string() })
+            }
+            "song.catalog" => {
+                let first = self.program.statements.iter().find(|s| !matches!(s, Statement::Comment(_)));
+                if call.name.is_some() || call.at != 0.0
+                    || !matches!(first, Some(Statement::Assignment { target, span_start, .. })
+                        if target == "song.catalog" && *span_start == span) {
+                    return Err("Use one leading song.catalog declaration at the start of the score".into());
+                }
+                let value = serde_json::to_string(&crate::metadata::catalog(value)?)
+                    .map_err(|error| error.to_string())?;
+                ctx.emit(EventKind::SetProperty { target: target.into(), value })
+            }
+            "song.title" | "song.artist" | "song.description" => {
+                let value = crate::metadata::display_assignment(target, value)?;
+                ctx.emit(EventKind::SetProperty { target: target.into(), value })
             }
             property if property.starts_with("song.") => {
                 let value = if let Some((min, max)) = crate::package::song_value_bounds(property) {

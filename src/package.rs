@@ -10,9 +10,18 @@ use crate::{
 
 pub const FORMAT: &str = "songwalker/score-v1";
 const FORMAT_WITH_VOICE: &str = "songwalker/score-v2";
+const FORMAT_WITH_METADATA: &str = "songwalker/score-v4";
 const FORMAT_WITH_ROUTING: &str = "songwalker/score-v3";
 
 fn format_for(score: &EventList) -> &'static str {
+    if score.events.iter().any(|event| match &event.kind {
+        EventKind::Note { instrument, .. } => instrument.composite.is_some()
+            || instrument.precursor_ms.is_some() || instrument.lookahead_seconds.is_some(),
+        EventKind::SetProperty { target, .. } => crate::metadata::is_property(target),
+        _ => false,
+    }) {
+        return FORMAT_WITH_METADATA;
+    }
     if score.events.iter().any(|event| matches!(event.kind,
         EventKind::SignalBus { .. } | EventKind::EffectReturn { .. })) {
         return FORMAT_WITH_ROUTING;
@@ -235,6 +244,40 @@ pub(crate) fn valid_effect_list(effects: &[compiler::Effect]) -> bool {
 pub(crate) const MAX_ADDITIVE_PARTIALS: usize = 16;
 
 pub fn validate_instrument(instrument: &InstrumentConfig) -> Result<(), String> {
+    validate_instrument_tree(instrument, 0, &mut 0)
+}
+
+fn validate_instrument_tree(instrument: &InstrumentConfig, depth: usize, nodes: &mut usize) -> Result<(), String> {
+    *nodes += 1;
+    if depth > 4 || *nodes > 24 {
+        return Err("Composite instrument nesting or node budget exceeded".into());
+    }
+    if let Some(composite) = &instrument.composite {
+        if instrument.preset_ref.is_some() || instrument.voice.is_some() || instrument.chip.is_some()
+            || !(1..=8).contains(&composite.children.len())
+            || composite.routes.len() != composite.children.len()
+            || composite.routes.iter().any(|route| !route.valid()) {
+            return Err("Invalid inline composite instrument".into());
+        }
+        for child in &composite.children {
+            if child.voice.is_some() || child.chip.is_some() || child.glide.is_some() {
+                return Err("Composite children require an oscillator, sampler or composite preset".into());
+            }
+            validate_instrument_tree(child, depth + 1, nodes)?;
+        }
+    }
+    if instrument.trigger_alias.as_ref().is_some_and(|alias| {
+        alias.is_empty() || alias.len() > 48
+            || !alias.bytes().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'_')
+    }) {
+        return Err("Invalid named trigger".into());
+    }
+
+    if instrument.precursor_ms.is_some_and(|n| !(0.0..=100.0).contains(&n))
+        || instrument.precursor_gain.is_some_and(|n| !(0.0..=0.25).contains(&n))
+        || instrument.lookahead_seconds.is_some_and(|n| !(0.0..=5.0).contains(&n)) {
+        return Err("Invalid instrument anticipation or track lookahead".into());
+    }
     if let Some(settings) = instrument.voice {
         settings.validate()?;
         if instrument.preset_ref.is_some() { return Err("Voice cannot use a sampler preset".into()); }
@@ -451,6 +494,11 @@ pub(crate) fn validate_score(score: &EventList) -> Result<(), String> {
                     return Err("Song delay must be at most two seconds at the selected tempo".into());
                 }
             }
+            EventKind::SetProperty { target, value }
+                if crate::metadata::is_property(target) =>
+            {
+                crate::metadata::validate_property(target, value).unwrap()?;
+            }
             EventKind::SetProperty { target, .. }
                 if mastering_bounds(target).is_none() && !matches!(
                     target.as_str(),
@@ -471,10 +519,11 @@ pub(crate) fn validate_score(score: &EventList) -> Result<(), String> {
 
 pub(crate) fn preset_names(score: &EventList) -> Vec<String> {
     let mut names = compiler::extract_preset_refs(score);
-    names.extend(score.events.iter().filter_map(|event| match &event.kind {
-        EventKind::Note { instrument, .. } => instrument.preset_ref.clone(),
-        _ => None,
-    }));
+    for event in &score.events {
+        if let EventKind::Note { instrument, .. } = &event.kind {
+            instrument.preset_dependencies(&mut names);
+        }
+    }
     names.sort();
     names.dedup();
     names
