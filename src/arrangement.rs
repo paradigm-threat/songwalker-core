@@ -350,6 +350,10 @@ impl<'a> Arrangement<'a> {
             })
             .collect();
         let prefix = wait_between(begin, clips[0].0);
+        // The edited call is sorted after calls already at its beat. Track its
+        // new source slot through compilation, even for identical overlapping calls.
+        let slot = clips.iter().position(|clip| clip.1 == usize::MAX).unwrap()
+            + usize::from(!prefix.is_empty());
         let mut helper = String::new();
         if !prefix.is_empty() {
             let existing = self.waits.first().map(|name| (*name).to_owned());
@@ -409,7 +413,13 @@ impl<'a> Arrangement<'a> {
         let (source, edits) = apply(&self.song.source, patches)?;
         let revised = SongDocument::compile(&source)?;
         let after = Arrangement::new(&revised)?;
-        let placement = self.validate(&after, moved, &phrase, beat)?;
+        let placement = after
+            .groups
+            .get(group_index.unwrap_or_default())
+            .and_then(|group| group.get(slot))
+            .ok_or(VALIDATION_ERROR)?
+            .id;
+        self.validate(&after, moved, placement, &phrase, beat)?;
         Ok(Change {
             source,
             edits,
@@ -564,42 +574,42 @@ impl Arrangement<'_> {
         &self,
         after: &Arrangement<'_>,
         moved: Option<usize>,
+        placement: usize,
         phrase: &str,
         beat: f64,
-    ) -> Result<usize, String> {
+    ) -> Result<(), String> {
+        if !after
+            .roots()
+            .any(|(id, clip)| id == placement && clip.track == phrase && near(clip.beat, beat))
+        {
+            return Err(VALIDATION_ERROR.into());
+        }
         let others: Vec<_> = self
             .roots()
             .filter(|(id, _)| Some(*id) != moved)
             .map(|(_, item)| item)
             .collect();
-        let references = schedule(self.song, moved, false);
-        for (id, added) in after
+        let remaining: Vec<_> = after
             .roots()
-            .filter(|(_, item)| item.track == phrase && near(item.beat, beat))
+            .filter(|(id, _)| *id != placement)
+            .map(|(_, item)| item)
+            .collect();
+        if others.len() != remaining.len()
+            || others.iter().zip(remaining).any(|(a, b)| {
+                a.track != b.track || !near(a.beat, b.beat) || !near(a.end_beat, b.end_beat)
+            })
+            || schedule(self.song, moved, false) != schedule(after.song, Some(placement), false)
         {
-            let remaining: Vec<_> = after
-                .roots()
-                .filter(|(other, _)| *other != id)
-                .map(|(_, item)| item)
-                .collect();
-            if others.len() != remaining.len()
-                || others.iter().zip(remaining).any(|(a, b)| {
-                    a.track != b.track || !near(a.beat, b.beat) || !near(a.end_beat, b.end_beat)
-                })
-                || references != schedule(after.song, Some(id), false)
-            {
-                continue;
-            }
-            if let Some(before) = moved {
-                if schedule(self.song, moved, true) != schedule(after.song, Some(id), true)
-                    || relative_clips(self.song, before) != relative_clips(after.song, id)
-                {
-                    continue;
-                }
-            }
-            return Ok(id);
+            return Err(VALIDATION_ERROR.into());
         }
-        Err(VALIDATION_ERROR.into())
+        if let Some(before) = moved {
+            if schedule(self.song, moved, true) != schedule(after.song, Some(placement), true)
+                || relative_clips(self.song, before) != relative_clips(after.song, placement)
+            {
+                return Err(VALIDATION_ERROR.into());
+            }
+        }
+        Ok(())
     }
 }
 
@@ -711,6 +721,27 @@ mod tests {
                 }
             )
             .is_err()
+        );
+    }
+
+    #[test]
+    fn identifies_the_new_call_when_an_identical_phrase_is_already_at_that_beat() {
+        let source = "verse(); track verse() { C4 4 }";
+        let edit = edit(
+            source,
+            Request::Place {
+                phrase: "verse()".into(),
+                beat: 0.0,
+            },
+        )
+        .unwrap();
+        assert_eq!(edit.placement, 1);
+        assert_eq!(edit.timeline.placements.len(), 2);
+        assert!(
+            edit.timeline
+                .placements
+                .iter()
+                .all(|clip| clip.name == "verse" && clip.beat == 0.0)
         );
     }
 
