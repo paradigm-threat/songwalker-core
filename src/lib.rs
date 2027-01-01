@@ -3,6 +3,7 @@ pub mod compiler;
 pub mod dsp;
 pub mod error;
 pub mod lexer;
+pub mod package;
 pub mod parser;
 pub mod preset;
 pub mod token;

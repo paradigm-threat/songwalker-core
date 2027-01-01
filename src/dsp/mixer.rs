@@ -36,6 +36,13 @@ impl Mixer {
             .collect()
     }
 
+    /// Copy the processed mix to a caller-owned buffer.
+    pub(crate) fn write_output(&self, output: &mut [f64]) {
+        for (destination, sample) in output.iter_mut().zip(&self.buffer) {
+            *destination = soft_clip(sample * self.master_gain);
+        }
+    }
+
     /// Access the raw buffer length.
     pub fn len(&self) -> usize {
         self.buffer.len()
