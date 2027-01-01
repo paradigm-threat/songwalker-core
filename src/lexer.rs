@@ -106,13 +106,7 @@ impl Lexer {
         self.skip_whitespace();
 
         if self.pos >= self.chars.len() {
-            return Ok(Spanned {
-                token: Token::EOF,
-                span: Span {
-                    start: self.pos,
-                    end: self.pos,
-                },
-            });
+            return Ok(self.spanned(Token::EOF, self.pos));
         }
 
         let start = self.pos;

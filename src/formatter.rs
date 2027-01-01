@@ -246,7 +246,9 @@ mod tests {
 
     #[test]
     fn preserves_comment_boundaries_dot_gate_and_explicit_steps() {
-        let source = "E4@.\n.\nF4 /2\n1/4\nG4 // keep this comment\n..\n";
+        let source = "// café ♫\nE4@.\n.\nF4 /2\n1/4\nG4 // keep this comment\n..";
+        let eof = Lexer::new(source).tokenize().unwrap().pop().unwrap().span;
+        assert_eq!(eof.start, source.len());
         let inline = format(source, Style::Inline).unwrap();
         assert_eq!(inline, source);
         let expanded = format(source, Style::Expanded).unwrap();
