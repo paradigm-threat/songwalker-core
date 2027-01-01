@@ -25,3 +25,5 @@ pub mod tuner;
 pub mod voice;
 
 pub(crate) mod phrase;
+
+mod anticipation;

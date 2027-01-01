@@ -102,7 +102,7 @@ impl Lexer {
         }
     }
 
-    fn next_token(&mut self) -> Result<Spanned, LexError> {
+    pub(crate) fn next_token(&mut self) -> Result<Spanned, LexError> {
         self.skip_whitespace();
 
         if self.pos >= self.chars.len() {

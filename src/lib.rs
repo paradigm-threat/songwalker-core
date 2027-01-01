@@ -11,6 +11,7 @@ pub mod formatter;
 pub mod instrument_editor;
 pub mod lexer;
 pub mod libraries;
+pub mod metadata;
 pub mod midi;
 pub mod package;
 pub mod parser;
@@ -497,6 +498,8 @@ enum WasmLoadedChild {
         split_points: Option<Vec<u8>>,
         #[serde(default, rename = "chainEffects")]
         chain_effects: Option<Vec<compiler::Effect>>,
+        #[serde(default)]
+        routes: Option<Vec<dsp::composite::NoteRoute>>,
     },
     Oscillator {
         #[serde(flatten)]
@@ -537,6 +540,8 @@ struct WasmLoadedPreset {
     #[serde(default)]
     audition_effects: Vec<compiler::Effect>,
     #[serde(default)]
+    routes: Option<Vec<dsp::composite::NoteRoute>>,
+    #[serde(default)]
     phrase: Option<WasmLoadedPhrase>,
 }
 
@@ -575,9 +580,9 @@ fn build_composite_child(child: &WasmLoadedChild) -> Result<dsp::composite::Comp
             sampler.envelope = envelope.clone();
             dsp::composite::CompositeChild::Sampler(sampler)
         }
-        WasmLoadedChild::Composite { mode, children, mix_levels, split_points, chain_effects } => {
+        WasmLoadedChild::Composite { mode, children, mix_levels, split_points, chain_effects, routes } => {
             dsp::composite::CompositeChild::Composite(Box::new(build_composite(
-                mode, children, mix_levels.clone(), split_points.clone(), chain_effects.as_deref(),
+                mode, children, mix_levels.clone(), split_points.clone(), chain_effects.as_deref(), routes.as_deref(),
             )?))
         }
         WasmLoadedChild::Oscillator { config, node_id } => {
@@ -598,8 +603,13 @@ fn build_composite(
     mix_levels: Option<Vec<f64>>,
     split_points: Option<Vec<u8>>,
     chain_effects: Option<&[compiler::Effect]>,
+    routes: Option<&[dsp::composite::NoteRoute]>,
 ) -> Result<dsp::composite::CompositeInstrument, String> {
     let mut children = children.iter().map(build_composite_child).collect::<Result<Vec<_>, _>>()?;
+    if mode == "routed" {
+        return dsp::composite::CompositeInstrument::new_routed(children, routes.ok_or("Missing composite routes")?.to_vec());
+    }
+    if routes.is_some() { return Err("Note routes require routed composite mode".into()); }
     if let Some(effects) = chain_effects {
         if mode != "chain" || children.len() != 1 || !package::valid_effect_list(effects)
             || effects.iter().any(|effect| matches!(effect, compiler::Effect::Sidechain { .. })) {
@@ -634,6 +644,7 @@ fn build_preset(preset: &WasmLoadedPreset) -> Result<dsp::engine::RegisteredPres
             preset.mix_levels.clone(),
             preset.split_points.clone(),
             preset.chain_effects.as_deref(),
+            preset.routes.as_deref(),
         )?)
     } else {
         dsp::engine::RegisteredPreset::Sampler(build_sampler_from_zones(&preset.zones, preset.is_drum_kit)?)
@@ -687,6 +698,7 @@ pub struct SongStream {
     bpm: f64,
     tuning_hz: f64,
     frames: usize,
+    display: std::sync::Arc<[metadata::DisplayPoint]>,
 }
 
 #[wasm_bindgen]
@@ -725,6 +737,10 @@ impl SongStream {
     #[wasm_bindgen(getter)]
     pub fn position(&self) -> usize {
         self.cursor.position()
+    }
+
+    pub fn display_timeline(&self) -> Result<String, JsValue> {
+        serde_json::to_string(self.display.as_ref()).map_err(|error| JsValue::from_str(&error.to_string()))
     }
 
     /// Optional source-instance readings for the current render cursor.
@@ -766,7 +782,8 @@ impl SongStream {
         let timing = package::score_timing(&document.output.score).map_err(|error| JsValue::from_str(&error))?;
         let cursor = self.cursor.edited_score(&document.output.score, &document.output.origins, &document.output.placements);
         let frames = cursor.remaining();
-        Ok(Self { cursor, bpm: timing.bpm, tuning_hz: timing.tuning_hz, frames })
+        let display = metadata::timeline(&document.output.score).map_err(|error| JsValue::from_str(&error))?.into();
+        Ok(Self { cursor, bpm: timing.bpm, tuning_hz: timing.tuning_hz, frames, display })
     }
 
     /// Call between cursors prepared from the same instrument assets.
@@ -776,7 +793,7 @@ impl SongStream {
 
     /// Prepare a checkpoint for a new loop mix without interrupting queued playback.
     pub fn monitor_variant(&self) -> SongStream {
-        Self { cursor: self.cursor.monitor_variant(), bpm: self.bpm, tuning_hz: self.tuning_hz, frames: self.frames }
+        Self { cursor: self.cursor.monitor_variant(), bpm: self.bpm, tuning_hz: self.tuning_hz, frames: self.frames, display: self.display.clone() }
     }
 
     pub fn adopt_loop_monitor(&mut self, prepared: &SongStream) {
@@ -832,7 +849,8 @@ impl SongStream {
         let timing = package::score_timing(score).map_err(|err| JsValue::from_str(&err))?;
         let cursor = engine.render_scoped_cursor(score, None, origins, placements);
         let frames = cursor.remaining();
-        Ok(Self { cursor, bpm: timing.bpm, tuning_hz: timing.tuning_hz, frames })
+        let display = metadata::timeline(score).map_err(|error| JsValue::from_str(&error))?.into();
+        Ok(Self { cursor, bpm: timing.bpm, tuning_hz: timing.tuning_hz, frames, display })
     }
 }
 
@@ -972,7 +990,7 @@ pub fn render_note_stream(
 
     let cursor = engine.render_cursor(&event_list);
     let frames = cursor.remaining().min(4 * sample_rate as usize);
-    Ok(SongStream { cursor, bpm, tuning_hz: tuning_pitch, frames })
+    Ok(SongStream { cursor, bpm, tuning_hz: tuning_pitch, frames, display: Default::default() })
 }
 
 /// One held MIDI note, including all of its prepared preset layers.
@@ -1122,6 +1140,14 @@ impl MidiVoice {
         let config = Self::config(instrument)?;
         let frequency = Self::frequency(pitch, tuning_hz)?;
         let rate = f64::from(rate);
+        if let Some(graph) = &config.composite {
+            let key = dsp::engine::note_to_midi(pitch).and_then(|note| u8::try_from(note).ok())
+                .filter(|key| *key < 128).ok_or_else(|| JsValue::from_str("Invalid composite audition key"))?;
+            let graph = dsp::engine::AudioEngine::new(rate).inline_graph(graph)
+                .ok_or_else(|| JsValue::from_str("Prepare the composite's referenced presets before audition"))?;
+            let voices = graph.trigger_note(key, (velocity / 127.0).clamp(0.0, 1.0), tuning_hz, rate);
+            return Ok(Self::with_voices(voices, &config, rate));
+        }
         let mut voice = dsp::voice::Voice::with_config(rate, &config);
         voice.note_on(frequency, (velocity / 127.0).clamp(0.0, 1.0));
         Ok(Self::with_voices(vec![dsp::composite::CompositeVoice::Oscillator(voice)], &config, rate))
@@ -1262,4 +1288,19 @@ mod tests {
         let max_samples = (4.0 * 44100.0) as usize;
         assert!(samples.len() <= max_samples);
     }
+}
+
+
+#[wasm_bindgen]
+pub fn inspect_song_metadata(bytes: &[u8]) -> Result<String, JsValue> {
+    let inspection = metadata::inspect_file(std::io::Cursor::new(bytes))
+        .map_err(|e| JsValue::from_str(&e))?;
+    serde_json::to_string(&inspection).map_err(|e| JsValue::from_str(&e.to_string()))
+}
+
+#[wasm_bindgen]
+pub fn package_display_timeline(bytes: &[u8]) -> Result<String, JsValue> {
+    let package = package::SongPackage::from_bytes(bytes).map_err(|e| JsValue::from_str(&e))?;
+    let timeline = metadata::timeline(package.score()).map_err(|e| JsValue::from_str(&e))?;
+    serde_json::to_string(&timeline).map_err(|e| JsValue::from_str(&e.to_string()))
 }

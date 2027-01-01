@@ -12,6 +12,7 @@ use super::automation::Automation;
 use super::track_automation::{TrackAutomation, VoiceFilter};
 
 use super::chorus::Chorus;
+use super::anticipation::{DEFAULT_HORIZON, MAX_PRECURSOR_SECONDS, Notice, Precursor};
 use super::composite::{CompositeInstrument, CompositeVoice};
 use super::compressor::Compressor;
 use super::delay::Delay;
@@ -268,7 +269,6 @@ fn note_to_midi_from_freq(freq: f64, tuning_pitch: f64) -> u8 {
 }
 
 /// Scheduled voice event for the engine.
-#[derive(PartialEq)]
 struct ScheduledNote {
     /// Sample offset when the note starts.
     start_sample: usize,
@@ -282,7 +282,17 @@ struct ScheduledNote {
     instrument: InstrumentConfig,
     route: VoiceRoute,
     vocal: Option<PreparedVoice>,
+    composite: Option<Arc<CompositeInstrument>>,
     automation: Option<Arc<TrackAutomation>>,
+}
+
+impl PartialEq for ScheduledNote {
+    fn eq(&self, other: &Self) -> bool {
+        self.start_sample == other.start_sample && self.release_sample == other.release_sample
+            && self.frequency == other.frequency && self.tuning_pitch == other.tuning_pitch
+            && self.gain == other.gain && self.velocity == other.velocity && self.instrument == other.instrument
+            && self.route == other.route && self.vocal == other.vocal && self.automation == other.automation
+    }
 }
 
 fn grouped_syllables(notes: &[ScheduledNote]) -> HashMap<usize, Vec<super::english::Phone>> {
@@ -664,6 +674,7 @@ pub struct RenderCursor {
     peak_limiter: Option<super::peak_limiter::PeakLimiter>,
     engine: AudioEngine,
     scheduled: Arc<[ScheduledNote]>,
+    precursors: Arc<[(Precursor, VoiceRoute)]>,
     phrases: PhraseSchedule,
     tuning_pitch: f64,
     total_samples: usize,
@@ -946,6 +957,27 @@ impl RenderCursor {
                     }
                 }
             }
+            let earliest = self.position.saturating_sub((MAX_PRECURSOR_SECONDS * self.engine.sample_rate).ceil() as usize);
+            let start_precursor = self.precursors.partition_point(|(cue, _)| cue.start < earliest);
+            for &(cue, route) in &self.precursors[start_precursor..] {
+                if cue.start >= end { break; }
+                let gain = self.monitor_mix.gain(route);
+                for frame in self.position.max(cue.start)..end.min(cue.end) {
+                    let index = frame - self.position;
+                    let sample = cue.sample(frame) * gain;
+                    if let Some(bus) = route.send {
+                        self.signal_inputs[bus][index].0 += sample;
+                        self.signal_inputs[bus][index].1 += sample;
+                    }
+                    if let Some(bus) = route.effects {
+                        let input = &mut self.track_inputs[bus][index];
+                        input.0 += sample;
+                        if self.track_effects[bus].stereo { input.1 += sample; }
+                    } else {
+                        self.mixer.add_stereo(index, sample, sample);
+                    }
+                }
+            }
             if !self.phrases.is_empty() {
                 for index in 0..count {
                     self.phrases.frame(self.position + index, |route, sample| {
@@ -1093,6 +1125,7 @@ impl RenderCursor {
             }),
             engine: self.engine.clone(),
             scheduled: self.scheduled.clone(),
+            precursors: self.precursors.clone(),
             phrases: self.phrases.reset(),
             tuning_pitch: self.tuning_pitch,
             total_samples: self.total_samples,
@@ -1148,6 +1181,10 @@ impl RenderCursor {
             .take_while(|(left, right)| left == right).count();
         let bound = self.scheduled.get(same).into_iter().chain(previous.scheduled.get(same))
             .fold(target.min(self.total_samples), |bound, note| bound.min(note.start_sample));
+        let shared_cues = self.precursors.iter().zip(previous.precursors.iter())
+            .take_while(|(first, second)| first == second).count();
+        let bound = self.precursors.get(shared_cues).into_iter().chain(previous.precursors.get(shared_cues))
+            .fold(bound, |bound, (cue, _)| bound.min(cue.start));
         self.loop_checkpoint = previous.loop_checkpoint.as_ref()
             .filter(|saved| saved.position <= bound).cloned();
         if previous.position <= bound {
@@ -1407,6 +1444,7 @@ impl AudioEngine {
 
         // Collect note events with their sample timings
         let mut scheduled: Vec<ScheduledNote> = Vec::new();
+        let mut composites = HashMap::new();
         for (index, evt) in event_list.events.iter().enumerate() {
             if let EventKind::Note {
                 pitch,
@@ -1434,6 +1472,10 @@ impl AudioEngine {
                         velocity: *velocity / 127.0,
                         instrument: self.resolve_oscillator(instrument),
                         vocal: None,
+                        composite: instrument.composite.as_ref().and_then(|graph| {
+                            let key = serde_json::to_vec(graph).ok()?;
+                            composites.entry(key).or_insert_with(|| self.inline_graph(graph).map(Arc::new)).clone()
+                        }),
                         automation: state.as_ref().and_then(|state| state.automation_route)
                             .and_then(|id| track_automation.get(&id)).cloned(),
                         route: VoiceRoute {
@@ -1526,6 +1568,7 @@ impl AudioEngine {
             let ceiling = value.parse::<f64>().ok()?;
             Some(super::peak_limiter::PeakLimiter::new(self.sample_rate, ceiling))
         });
+        let precursors = self.prepare_precursors(&scheduled);
         let phrases = PhraseSchedule::new(&scheduled, &self.preset_registry, placements,
             60.0 * self.sample_rate / bpm, self.sample_rate);
         RenderCursor {
@@ -1533,6 +1576,7 @@ impl AudioEngine {
             phrases,
             engine: self.clone(),
             scheduled: scheduled.into(),
+            precursors: precursors.into(),
             tuning_pitch,
             total_samples,
             position: 0,
@@ -1574,6 +1618,9 @@ impl AudioEngine {
     }
 
     fn release_seconds(&self, instrument: &crate::compiler::InstrumentConfig) -> f64 {
+        if let Some(graph) = &instrument.composite {
+            return graph.children.iter().map(|child| self.release_seconds(child)).fold(0.0, f64::max);
+        }
         if let Some(settings) = &instrument.chip {
             if settings.release == "gate" {
                 return 0.02;
@@ -1600,6 +1647,63 @@ impl AudioEngine {
         self.chip_registry.get(&settings.cache_key(&digest, self.sample_rate as u32)).cloned()
     }
 
+    fn prepare_precursors(&self, scheduled: &[ScheduledNote]) -> Vec<(Precursor, VoiceRoute)> {
+        let mut precursors = Vec::new();
+        let mut cues = Vec::new();
+        for (seed, note) in scheduled.iter().enumerate() {
+            if note.velocity == 0.0 || note.gain == 0.0 || note.start_sample == 0 { continue; }
+            let horizon = note.instrument.lookahead_seconds.unwrap_or(DEFAULT_HORIZON);
+            let notice = Notice {
+                key: note_to_midi_from_freq(note.frequency, note.tuning_pitch),
+                alias: note.instrument.trigger_alias.as_deref(),
+                render_cursor: note.start_sample.saturating_sub((horizon * self.sample_rate) as usize),
+                target_frame: note.start_sample,
+                sample_rate: self.sample_rate,
+                seed: seed as u32,
+            };
+            let gain = note.velocity * note.gain;
+            if let Some(graph) = &note.composite {
+                graph.anticipate(notice, gain, &mut cues);
+            } else if let Some(RegisteredPreset::Composite(graph)) = note.instrument.preset_ref.as_ref()
+                .and_then(|name| self.preset_registry.get(name)).map(AsRef::as_ref) {
+                graph.anticipate(notice, gain, &mut cues);
+            } else {
+                notice.prepare(&note.instrument, gain, &mut cues);
+            }
+            precursors.extend(cues.drain(..).map(|cue| (cue, note.route)));
+        }
+        precursors.sort_by_key(|(cue, _)| cue.start);
+        // Bound render work for pathological scores with many simultaneous notes.
+        let mut ends = std::collections::BinaryHeap::new();
+        precursors.retain(|(cue, _)| {
+            while ends.peek().is_some_and(|end: &std::cmp::Reverse<usize>| end.0 <= cue.start) {
+                ends.pop();
+            }
+            if ends.len() >= 32 { return false; }
+            ends.push(std::cmp::Reverse(cue.end));
+            true
+        });
+        precursors
+    }
+
+    pub(crate) fn inline_graph(&self, config: &crate::compiler::InlineComposite) -> Option<CompositeInstrument> {
+        use super::composite::CompositeChild;
+        let children = config.children.iter().map(|child| {
+            if let Some(graph) = &child.composite {
+                return self.inline_graph(graph).map(|graph| CompositeChild::Composite(Box::new(graph)));
+            }
+            if let Some(name) = &child.preset_ref {
+                return match self.preset_registry.get(name)?.as_ref() {
+                    RegisteredPreset::Sampler(sampler) => Some(CompositeChild::Sampler(sampler.clone())),
+                    RegisteredPreset::Composite(composite) => Some(CompositeChild::Composite(Box::new(composite.clone()))),
+                    RegisteredPreset::Phrase(_) => None,
+                };
+            }
+            Some(CompositeChild::Oscillator(child.clone()))
+        }).collect::<Option<Vec<_>>>()?;
+        CompositeInstrument::new_routed(children, config.routes.clone()).ok()
+    }
+
     fn start_voice(&self, note: &ScheduledNote) -> Option<ActiveVoice> {
         if note.instrument.waveform == "silence" { return None; }
         if let Some(settings) = &note.instrument.chip {
@@ -1613,6 +1717,13 @@ impl AudioEngine {
                 note.instrument.chip_id,
             )));
         }
+        if let Some(composite) = &note.composite {
+            let midi = note_to_midi_from_freq(note.frequency, note.tuning_pitch);
+            let voices = composite.trigger_spelled_note(midi, note.instrument.trigger_alias.as_deref(),
+                note.velocity, note.tuning_pitch, self.sample_rate);
+            return (!voices.is_empty()).then_some(ActiveVoice::Composite(voices, note.release_sample));
+        }
+        if note.instrument.composite.is_some() { return None; }
         if let Some(preset) = note
             .instrument
             .preset_ref
@@ -1629,8 +1740,9 @@ impl AudioEngine {
                 }),
                 RegisteredPreset::Phrase(_) => None,
                 RegisteredPreset::Composite(composite) => {
-                    let voices = composite.trigger_note(
-                        midi_note, note.velocity, note.tuning_pitch, self.sample_rate,
+                    let voices = composite.trigger_spelled_note(
+                        midi_note, note.instrument.trigger_alias.as_deref(),
+                        note.velocity, note.tuning_pitch, self.sample_rate,
                     );
                     (!voices.is_empty()).then_some(ActiveVoice::Composite(voices, note.release_sample))
                 }

@@ -440,7 +440,7 @@ impl Parser {
                 span_start: start_span,
                 span_end: end_span,
             })
-        } else if crate::dsp::engine::note_to_midi(&name).is_some() {
+        } else {
             let transpose = self.parse_transpose()?;
             let step_duration = self.try_parse_duration()?;
             let span_end = self.tokens[self.pos - 1].span.end;
@@ -448,12 +448,6 @@ impl Parser {
                 pitch: name, velocity, audible_duration: play_duration, step_duration, transpose,
                 span_start: start_span, span_end,
             }))
-        } else {
-            Err(ParseError::UnexpectedToken {
-                expected: "( for track call, or = for assignment".into(),
-                found: self.peek(),
-                span: self.span(),
-            })
         }
     }
 

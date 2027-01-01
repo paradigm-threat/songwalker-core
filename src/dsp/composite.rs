@@ -23,6 +23,45 @@ pub enum CompositeMode {
     Chain,
 }
 
+/// One child route. Named routes consume only written aliases. A pitched route
+/// consumes literal pitches and raw MIDI keys within its inclusive range.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NoteRoute {
+    #[serde(default)]
+    pub aliases: Vec<String>,
+    #[serde(default)]
+    pub low: u8,
+    #[serde(default = "highest_key")]
+    pub high: u8,
+    #[serde(default = "unity")]
+    pub gain: f64,
+}
+
+fn highest_key() -> u8 { 127 }
+fn unity() -> f64 { 1.0 }
+
+impl Default for NoteRoute {
+    fn default() -> Self { Self { aliases: Vec::new(), low: 0, high: 127, gain: 1.0 } }
+}
+
+impl NoteRoute {
+    pub(crate) fn valid(&self) -> bool {
+        self.low <= self.high && self.high <= 127 && (0.0..=1.0).contains(&self.gain)
+            && self.aliases.len() <= 128
+            && self.aliases.iter().all(|name| !name.is_empty() && name.len() <= 48
+                && name.as_bytes()[0].is_ascii_lowercase()
+                && name.bytes().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'_'))
+    }
+
+    fn matches(&self, key: u8, alias: Option<&str>) -> bool {
+        match alias {
+            Some(alias) => self.aliases.iter().any(|name| name == alias),
+            None => self.aliases.is_empty() && (self.low..=self.high).contains(&key),
+        }
+    }
+}
+
 /// A loaded composite instrument.
 #[derive(Debug, Clone)]
 pub struct CompositeInstrument {
@@ -33,6 +72,7 @@ pub struct CompositeInstrument {
     /// Split points (MIDI note boundaries) for Split mode.
     pub split_points: Option<Vec<u8>>,
     chain_effects: Vec<Effect>,
+    routes: Option<Vec<NoteRoute>>,
 }
 
 /// A child node in a composite instrument (resolved to a concrete type).
@@ -47,6 +87,16 @@ pub enum CompositeChild {
     Composite(Box<CompositeInstrument>),
 }
 
+impl CompositeChild {
+    fn anticipate(&self, notice: super::anticipation::Notice<'_>, gain: f64, output: &mut Vec<super::anticipation::Precursor>) {
+        match self {
+            Self::Oscillator(config) | Self::AddressedOscillator(config, _) => notice.prepare(config, gain, output),
+            Self::Composite(graph) => graph.anticipate(notice, gain, output),
+            Self::Sampler(_) => {}
+        }
+    }
+}
+
 impl CompositeInstrument {
     pub fn new_layer(children: Vec<CompositeChild>, mix_levels: Option<Vec<f64>>) -> Self {
         CompositeInstrument {
@@ -55,6 +105,7 @@ impl CompositeInstrument {
             mix_levels,
             split_points: None,
             chain_effects: Vec::new(),
+            routes: None,
         }
     }
 
@@ -65,6 +116,7 @@ impl CompositeInstrument {
             mix_levels: None,
             split_points,
             chain_effects: Vec::new(),
+            routes: None,
         }
     }
 
@@ -75,6 +127,49 @@ impl CompositeInstrument {
             mix_levels: None,
             split_points: None,
             chain_effects: effects,
+            routes: None,
+        }
+    }
+
+    pub fn new_routed(children: Vec<CompositeChild>, routes: Vec<NoteRoute>) -> Result<Self, String> {
+        if !(1..=8).contains(&children.len()) || routes.len() != children.len()
+            || routes.iter().any(|route| !route.valid()) {
+            return Err("A routed composite needs 1 to 8 valid child routes".into());
+        }
+        Ok(Self { routes: Some(routes), ..Self::new_layer(children, None) })
+    }
+
+    pub(crate) fn anticipate(&self, note: super::anticipation::Notice<'_>, gain: f64, output: &mut Vec<super::anticipation::Precursor>) {
+        if let Some(routes) = &self.routes {
+            for (child, route) in self.children.iter().zip(routes) {
+                if route.matches(note.key, note.alias) && route.gain > 0.0 {
+                    child.anticipate(note, gain * route.gain, output);
+                }
+            }
+            return;
+        }
+        match self.mode {
+            CompositeMode::Layer => {
+                for (index, child) in self.children.iter().enumerate() {
+                    let level = self.mix_levels.as_ref().and_then(|levels| levels.get(index)).copied().unwrap_or(1.0);
+                    child.anticipate(note, gain * level, output);
+                }
+            }
+            CompositeMode::Split => {
+                let child = if let Some(points) = &self.split_points {
+                    let index = points.partition_point(|point| *point <= note.key);
+                    self.children.get(index.min(self.children.len().saturating_sub(1)))
+                } else {
+                    self.children.iter().find(|child| match child {
+                        CompositeChild::Sampler(sampler) => sampler.find_zone(note.key).is_some(),
+                        _ => true,
+                    })
+                };
+                if let Some(child) = child { child.anticipate(note, gain, output); }
+            }
+            CompositeMode::Chain => {
+                if let Some(child) = self.children.first() { child.anticipate(note, gain, output); }
+            }
         }
     }
 
@@ -97,7 +192,7 @@ impl CompositeInstrument {
     pub(crate) fn solo_oscillator(&self) -> Option<&InstrumentConfig> {
         match self.children.as_slice() {
             [CompositeChild::Oscillator(config) | CompositeChild::AddressedOscillator(config, _)]
-                if matches!(self.mode, CompositeMode::Layer) && self.mix_levels.is_none() =>
+                if matches!(self.mode, CompositeMode::Layer) && self.mix_levels.is_none() && self.routes.is_none() =>
             {
                 Some(config)
             }
@@ -127,6 +222,25 @@ impl CompositeInstrument {
         tuning_pitch: f64,
         engine_sample_rate: f64,
     ) -> Vec<CompositeVoice> {
+        self.trigger_spelled_note(midi_note, None, velocity, tuning_pitch, engine_sample_rate)
+    }
+
+    pub(crate) fn trigger_spelled_note(
+        &self,
+        midi_note: u8,
+        alias: Option<&str>,
+        velocity: f64,
+        tuning_pitch: f64,
+        engine_sample_rate: f64,
+    ) -> Vec<CompositeVoice> {
+        if let Some(routes) = &self.routes {
+            return self.children.iter().zip(routes)
+                .filter(|(_, route)| route.gain > 0.0 && route.matches(midi_note, alias))
+                .flat_map(|(child, route)| trigger_child(
+                    child, midi_note, alias, velocity * route.gain, tuning_pitch, engine_sample_rate,
+                ))
+                .collect();
+        }
         match self.mode {
             CompositeMode::Layer => {
                 // All children play simultaneously
@@ -141,6 +255,7 @@ impl CompositeInstrument {
                     let child_voices = trigger_child(
                         child,
                         midi_note,
+                        alias,
                         velocity * mix,
                         tuning_pitch,
                         engine_sample_rate,
@@ -159,10 +274,10 @@ impl CompositeInstrument {
                             child_idx = i + 1;
                         }
                     }
-                    child_idx = child_idx.min(self.children.len() - 1);
+                    child_idx = child_idx.min(self.children.len().saturating_sub(1));
 
                     if let Some(child) = self.children.get(child_idx) {
-                        trigger_child(child, midi_note, velocity, tuning_pitch, engine_sample_rate)
+                        trigger_child(child, midi_note, alias, velocity, tuning_pitch, engine_sample_rate)
                     } else {
                         Vec::new()
                     }
@@ -173,6 +288,7 @@ impl CompositeInstrument {
                         let voices = trigger_child(
                             child,
                             midi_note,
+                            alias,
                             velocity,
                             tuning_pitch,
                             engine_sample_rate,
@@ -191,6 +307,7 @@ impl CompositeInstrument {
                 let voices = trigger_child(
                     source,
                     midi_note,
+                    alias,
                     velocity,
                     tuning_pitch,
                     engine_sample_rate,
@@ -219,6 +336,7 @@ fn midi_to_freq(midi_note: u8, tuning_pitch: f64) -> f64 {
 fn trigger_child(
     child: &CompositeChild,
     midi_note: u8,
+    alias: Option<&str>,
     velocity: f64,
     tuning_pitch: f64,
     engine_sample_rate: f64,
@@ -239,7 +357,7 @@ fn trigger_child(
             vec![CompositeVoice::Oscillator(voice)]
         }
         CompositeChild::Composite(composite) => {
-            composite.trigger_note(midi_note, velocity, tuning_pitch, engine_sample_rate)
+            composite.trigger_spelled_note(midi_note, alias, velocity, tuning_pitch, engine_sample_rate)
         }
     }
 }
@@ -569,5 +687,45 @@ mod tests {
             }
         }
         assert!(finished, "Voice should finish after note_off");
+    }
+}
+
+#[cfg(test)]
+mod spelling_tests {
+    use super::*;
+    use crate::{compiler::EventKind, package::SongPackage, dsp::engine::AudioEngine};
+
+    #[test]
+    fn trackless_spelling_routes_identical_midi_keys_to_independent_children() {
+        let code = "const split = Composite([{ instrument: Oscillator({type: 'sine', mixer: 0.1}), aliases: ['kick'] }, { instrument: Oscillator({type: 'triangle', mixer: 0.1}), low: C1, high: C3 }])\nsplit.noteNames = {kick: 'C2'}\nsong.instrument = split\nkick C2 1";
+        let package = SongPackage::compile(code).unwrap();
+        let encoded = package.to_bytes().unwrap();
+        let reopened = SongPackage::from_bytes(&encoded).unwrap();
+        let events: Vec<_> = reopened.score().events.iter().filter_map(|event| {
+            if let EventKind::Note { pitch, instrument, .. } = &event.kind {
+                assert!(event.track_name.is_none());
+                Some((pitch.as_str(), instrument.trigger_alias.as_deref()))
+            } else { None }
+        }).collect();
+        assert_eq!(events, [("C2", Some("kick")), ("C2", None)]);
+        let engine = AudioEngine::new(8_000.0);
+        let all = engine.render(package.score());
+        let kick = SongPackage::compile(&code.replace("kick C2 1", "kick 1")).unwrap();
+        let bass = SongPackage::compile(&code.replace("kick C2 1", "C2 1")).unwrap();
+        let kick = engine.render(kick.score());
+        let bass = engine.render(bass.score());
+        assert_ne!(kick, bass);
+        assert_eq!(engine.render(reopened.score()), all);
+        assert_ne!(all, kick);
+        assert_ne!(all, bass);
+        let config = reopened.score().events.iter().find_map(|event| match &event.kind {
+            EventKind::Note { instrument, .. } => instrument.composite.as_ref(),
+            _ => None,
+        }).unwrap();
+        let graph = engine.inline_graph(config).unwrap();
+        let kick = graph.trigger_spelled_note(36, Some("kick"), 1.0, 440.0, 8_000.0);
+        let bass = graph.trigger_note(36, 1.0, 440.0, 8_000.0);
+        assert_eq!((kick.len(), bass.len()), (1, 1));
+        assert!(graph.trigger_spelled_note(36, Some("hat"), 1.0, 440.0, 8_000.0).is_empty());
     }
 }

@@ -5,7 +5,7 @@ use flate2::{Compression, GzBuilder, bufread::GzDecoder};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeSet, HashMap};
-use std::io::{Read, Write};
+use std::io::{Cursor, Read, Seek, SeekFrom, Write};
 use std::ops::Range;
 use url::Url;
 use wasm_bindgen::prelude::*;
@@ -51,89 +51,131 @@ pub struct Archive {
     files: HashMap<String, usize>,
 }
 
+type Layout = (Manifest, HashMap<String, Range<usize>>, HashMap<String, usize>);
+
+fn read_layout(mut reader: impl Read, length: usize) -> Result<Layout, String> {
+    let mut header = [0; HEADER_BYTES];
+    if length >= PUBLISH_LIMIT || length < HEADER_BYTES
+        || reader.read_exact(&mut header).is_err() || !Archive::is_archive(&header)
+    {
+        return Err("Invalid Songwalker archive header or download size".into());
+    }
+    let manifest_len = u32::from_le_bytes(
+        header[MAGIC.len()..].try_into().expect("fixed-size archive length")
+    ) as usize;
+    if manifest_len > MAX_MANIFEST_BYTES || manifest_len > length - HEADER_BYTES {
+        return Err("Invalid Songwalker archive manifest length".into());
+    }
+    let mut data = vec![0; manifest_len];
+    reader.read_exact(&mut data).map_err(|error| error.to_string())?;
+    let manifest: Manifest = serde_json::from_slice(&data)
+        .map_err(|error| format!("Invalid Songwalker archive manifest: {error}"))?;
+    if manifest.files.len() > MAX_FILES {
+        return Err("Songwalker archive has too many files".into());
+    }
+    let manifest_end = HEADER_BYTES + manifest_len;
+    let mut offset = manifest_end;
+    let mut expanded = 0;
+    let mut files = HashMap::new();
+    let mut ranges = HashMap::new();
+    let mut references = BTreeSet::new();
+    for (index, file) in manifest.files.iter().enumerate() {
+        if !valid_path(&file.path)
+            || files.insert(file.path.clone(), index).is_some()
+            || file.sha256.len() != 64
+            || !file.sha256.bytes().all(|byte| byte.is_ascii_hexdigit())
+            || file.size > MAX_EXPANDED_BYTES
+        {
+            return Err(format!("Invalid or duplicate archive file '{}'", file.path));
+        }
+        if let Some(reference) = &file.reference
+            && (!valid_reference(reference) || !references.insert(reference.as_str()))
+        {
+            return Err(format!(
+                "Invalid or duplicate asset reference '{reference}'"
+            ));
+        }
+        match &file.storage {
+            Storage::Embedded { packed_bytes } => {
+                expanded += file.size;
+                if expanded > MAX_EXPANDED_BYTES
+                    || *packed_bytes == 0
+                    || *packed_bytes > length - offset
+                {
+                    return Err(
+                        "Songwalker archive exceeds its expanded size or has a truncated entry"
+                            .into(),
+                    );
+                }
+                let end = offset + packed_bytes;
+                ranges.insert(file.path.clone(), offset..end);
+                offset = end;
+            }
+            Storage::External { url } => {
+                if !valid_https(url) || file.reference.is_none() {
+                    return Err(format!("Invalid external archive asset '{}'", file.path));
+                }
+            }
+        }
+    }
+    if offset != length
+        || !manifest.entry.ends_with(".sw")
+        || !ranges.contains_key(&manifest.entry)
+        || files
+            .get(&manifest.entry)
+            .is_some_and(|index| manifest.files[*index].reference.is_some())
+    {
+        return Err("Songwalker archive has trailing bytes or no embedded entry source".into());
+    }
+    Ok((manifest, ranges, files))
+}
+
+fn decode_file(file: &FileEntry, packed: &[u8]) -> Result<Vec<u8>, String> {
+    let path = &file.path;
+    let mut decoder = GzDecoder::new(packed);
+    let mut output = Vec::new();
+    decoder
+        .by_ref()
+        .take(file.size as u64 + 1)
+        .read_to_end(&mut output)
+        .map_err(|error| format!("Could not decompress '{path}': {error}"))?;
+    if output.len() != file.size
+        || !decoder.into_inner().is_empty()
+        || hash(&output) != file.sha256.to_ascii_lowercase()
+    {
+        return Err(format!(
+            "Archive file '{path}' failed its size or digest check"
+        ));
+    }
+    Ok(output)
+}
+
+pub fn read_entry_source(mut reader: impl Read + Seek) -> Result<String, String> {
+    let length = reader.seek(SeekFrom::End(0)).map_err(|error| error.to_string())?;
+    let length = usize::try_from(length).map_err(|_| "Archive size is not representable")?;
+    reader.seek(SeekFrom::Start(0)).map_err(|error| error.to_string())?;
+    let (manifest, ranges, files) = read_layout(&mut reader, length)?;
+    let file = &manifest.files[files[&manifest.entry]];
+    if file.size > MAX_SOURCE_BYTES {
+        return Err("Archive entry source is too large".into());
+    }
+    let range = &ranges[&manifest.entry];
+    reader.seek(SeekFrom::Start(range.start as u64)).map_err(|error| error.to_string())?;
+    let mut packed = vec![0; range.len()];
+    reader.read_exact(&mut packed).map_err(|error| error.to_string())?;
+    String::from_utf8(decode_file(file, &packed)?)
+        .map_err(|_| "Expected UTF-8 archive entry source".into())
+}
+
 impl Archive {
     pub fn is_archive(bytes: &[u8]) -> bool {
         bytes.starts_with(MAGIC)
     }
 
     pub fn open(bytes: Vec<u8>) -> Result<Self, String> {
-        if bytes.len() >= PUBLISH_LIMIT || !Self::is_archive(&bytes) || bytes.len() < HEADER_BYTES {
-            return Err("Invalid Songwalker archive header or download size".into());
-        }
-        let manifest_len = u32::from_le_bytes(
-            bytes[MAGIC.len()..HEADER_BYTES]
-                .try_into()
-                .expect("fixed-size archive length"),
-        ) as usize;
-        if manifest_len > MAX_MANIFEST_BYTES || manifest_len > bytes.len() - HEADER_BYTES {
-            return Err("Invalid Songwalker archive manifest length".into());
-        }
-        let manifest_end = HEADER_BYTES + manifest_len;
-        let manifest: Manifest = serde_json::from_slice(&bytes[HEADER_BYTES..manifest_end])
-            .map_err(|error| format!("Invalid Songwalker archive manifest: {error}"))?;
-        if manifest.files.len() > MAX_FILES {
-            return Err("Songwalker archive has too many files".into());
-        }
-
-        let mut offset = manifest_end;
-        let mut expanded = 0;
-        let mut files = HashMap::new();
-        let mut ranges = HashMap::new();
-        let mut references = BTreeSet::new();
-        for (index, file) in manifest.files.iter().enumerate() {
-            if !valid_path(&file.path)
-                || files.insert(file.path.clone(), index).is_some()
-                || file.sha256.len() != 64
-                || !file.sha256.bytes().all(|byte| byte.is_ascii_hexdigit())
-                || file.size > MAX_EXPANDED_BYTES
-            {
-                return Err(format!("Invalid or duplicate archive file '{}'", file.path));
-            }
-            if let Some(reference) = &file.reference
-                && (!valid_reference(reference) || !references.insert(reference.as_str()))
-            {
-                return Err(format!(
-                    "Invalid or duplicate asset reference '{reference}'"
-                ));
-            }
-            match &file.storage {
-                Storage::Embedded { packed_bytes } => {
-                    expanded += file.size;
-                    if expanded > MAX_EXPANDED_BYTES
-                        || *packed_bytes == 0
-                        || *packed_bytes > bytes.len() - offset
-                    {
-                        return Err(
-                            "Songwalker archive exceeds its expanded size or has a truncated entry"
-                                .into(),
-                        );
-                    }
-                    let end = offset + packed_bytes;
-                    ranges.insert(file.path.clone(), offset..end);
-                    offset = end;
-                }
-                Storage::External { url } => {
-                    if !valid_https(url) || file.reference.is_none() {
-                        return Err(format!("Invalid external archive asset '{}'", file.path));
-                    }
-                }
-            }
-        }
-        if offset != bytes.len()
-            || !manifest.entry.ends_with(".sw")
-            || !ranges.contains_key(&manifest.entry)
-            || files
-                .get(&manifest.entry)
-                .is_some_and(|index| manifest.files[*index].reference.is_some())
-        {
-            return Err("Songwalker archive has trailing bytes or no embedded entry source".into());
-        }
-        Ok(Self {
-            manifest,
-            bytes,
-            ranges,
-            files,
-        })
+        let length = bytes.len();
+        let (manifest, ranges, files) = read_layout(Cursor::new(&bytes), length)?;
+        Ok(Self { manifest, bytes, ranges, files })
     }
 
     pub fn manifest(&self) -> &Manifest {
@@ -146,22 +188,7 @@ impl Archive {
             .get(path)
             .ok_or_else(|| format!("Archive file '{path}' is not embedded"))?;
         let file = &self.manifest.files[self.files[path]];
-        let mut decoder = GzDecoder::new(&self.bytes[range.clone()]);
-        let mut output = Vec::new();
-        decoder
-            .by_ref()
-            .take(file.size as u64 + 1)
-            .read_to_end(&mut output)
-            .map_err(|error| format!("Could not decompress '{path}': {error}"))?;
-        if output.len() != file.size
-            || !decoder.into_inner().is_empty()
-            || hash(&output) != file.sha256.to_ascii_lowercase()
-        {
-            return Err(format!(
-                "Archive file '{path}' failed its size or digest check"
-            ));
-        }
-        Ok(output)
+        decode_file(file, &self.bytes[range.clone()])
     }
 
     pub fn source(&self, path: &str) -> Result<String, String> {
