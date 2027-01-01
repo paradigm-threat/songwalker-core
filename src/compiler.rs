@@ -414,13 +414,13 @@ struct ResolvedInstrument {
 
 #[derive(Debug, Serialize)]
 pub(crate) struct EditorPlacement {
-    track: String,
-    source_start: usize,
+    pub(crate) track: String,
+    pub(crate) source_start: usize,
     source_end: usize,
     pub(crate) beat: f64,
     pub(crate) end_beat: f64,
     pub(crate) parent: Option<usize>,
-    generated: bool,
+    pub(crate) generated: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pitch_shift: Option<i32>,
 }

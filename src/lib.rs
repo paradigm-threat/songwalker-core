@@ -1,4 +1,5 @@
 pub mod archive;
+pub mod arrangement;
 pub mod ast;
 pub mod chip;
 pub mod compiler;
@@ -158,6 +159,19 @@ impl SongDocument {
     #[wasm_bindgen(constructor)]
     pub fn new(source: &str) -> Result<SongDocument, JsValue> {
         Self::compile(source).map_err(|error| JsValue::from_str(&error))
+    }
+
+    /// Inspect the arrangement using the compiled document used for playback.
+    pub fn arrangement(&self) -> Result<JsValue, JsValue> {
+        let timeline = arrangement::inspect_document(self).map_err(|error| JsValue::from_str(&error))?;
+        serde_wasm_bindgen::to_value(&timeline).map_err(|error| JsValue::from_str(&error.to_string()))
+    }
+
+    /// Move or place an existing phrase and return validated source and UTF-16 edits.
+    pub fn edit_arrangement(&self, request: JsValue) -> Result<JsValue, JsValue> {
+        let request = serde_wasm_bindgen::from_value(request).map_err(|error| JsValue::from_str(&error.to_string()))?;
+        let change = arrangement::edit_document(self, request).map_err(|error| JsValue::from_str(&error))?;
+        serde_wasm_bindgen::to_value(&change).map_err(|error| JsValue::from_str(&error.to_string()))
     }
 
     /// Prepare the same source for a track audition that bypasses song.solo.
