@@ -1,5 +1,7 @@
 //! Voice — A single note instance combining oscillator + envelope.
 
+use std::sync::Arc;
+
 use crate::compiler::InstrumentConfig;
 
 use super::envelope::Envelope;
@@ -15,6 +17,8 @@ pub struct Voice {
     /// Velocity gain [0, 1].
     pub velocity: f64,
     gain: f64,
+    rack_gain: Option<(f64, f64)>,
+    rack_node: Option<Arc<str>>,
     filters: Vec<BiquadFilter>,
     modulation: Option<Modulation>,
     pitch_envelope: Option<(Envelope, f64)>,
@@ -65,6 +69,8 @@ impl Voice {
             envelope: Envelope::new(sample_rate),
             velocity: 1.0,
             gain: 1.0,
+            rack_gain: None,
+            rack_node: None,
             filters: Vec::new(),
             modulation: None,
             pitch_envelope: None,
@@ -143,6 +149,8 @@ impl Voice {
             envelope: env,
             velocity: 1.0,
             gain: config.mixer.unwrap_or(1.0).clamp(0.0, 1.0),
+            rack_gain: None,
+            rack_node: None,
             filters,
             modulation,
             pitch_envelope: config.pitch_envelope.filter(|env| env.depth != 0.0)
@@ -177,6 +185,34 @@ impl Voice {
         self.envelope.gate_on();
         if let Some((envelope, _)) = &mut self.pitch_envelope {
             envelope.restart();
+        }
+    }
+
+    pub(crate) fn address_rack_node(&mut self, node: Arc<str>) {
+        self.rack_node = Some(node);
+    }
+
+    pub(crate) fn set_rack_parameter(&mut self, node: &str, parameter: &str, value: f64) {
+        if self.rack_node.as_deref() != Some(node) {
+            return;
+        }
+        match parameter {
+            "mixer" if (0.0..=1.0).contains(&value) => {
+                let smoothing = 1.0 - (-1.0 / (0.005 * self.oscillator.sample_rate())).exp();
+                self.rack_gain = Some((value, smoothing));
+            }
+            "lowpass" if (20.0..=20_000.0).contains(&value) => {
+                let cutoff = value.min(self.oscillator.sample_rate() * 0.45);
+                if let Some(filter) = self.modulation.as_mut().and_then(|value| value.filter.as_mut()) {
+                    filter.cutoff = cutoff;
+                    filter.until_update = 0;
+                } else if let Some(filter) = self.filters.iter_mut()
+                    .find(|filter| filter.filter_type == FilterType::Lowpass)
+                {
+                    filter.set_frequency(cutoff);
+                }
+            }
+            _ => {}
         }
     }
 
@@ -258,6 +294,13 @@ impl Voice {
         }
 
         let filtered = self.filters.iter_mut().fold(osc, |value, filter| filter.process(value));
+        if let Some((target, smoothing)) = self.rack_gain {
+            self.gain += (target - self.gain) * smoothing;
+            if (target - self.gain).abs() < 1e-6 {
+                self.gain = target;
+                self.rack_gain = None;
+            }
+        }
         filtered * level * env * self.velocity * self.gain
     }
 

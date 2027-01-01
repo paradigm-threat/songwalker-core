@@ -5,9 +5,12 @@
 //! - **Split**: Route notes to children by MIDI key range
 //! - **Chain**: Audio passes through children in series (for effects)
 
-use super::sampler::{SamplerVoice, Sampler};
+use std::sync::Arc;
+
+use super::engine::StreamEffects;
+use super::sampler::{Sampler, SamplerVoice};
 use super::voice::Voice;
-use crate::compiler::InstrumentConfig;
+use crate::compiler::{Effect, InstrumentConfig};
 
 /// Mode of combination for composite children.
 #[derive(Debug, Clone, PartialEq)]
@@ -29,6 +32,7 @@ pub struct CompositeInstrument {
     pub mix_levels: Option<Vec<f64>>,
     /// Split points (MIDI note boundaries) for Split mode.
     pub split_points: Option<Vec<u8>>,
+    chain_effects: Vec<Effect>,
 }
 
 /// A child node in a composite instrument (resolved to a concrete type).
@@ -38,6 +42,7 @@ pub enum CompositeChild {
     Sampler(Sampler),
     /// An oscillator with configuration.
     Oscillator(InstrumentConfig),
+    AddressedOscillator(InstrumentConfig, Arc<str>),
     /// A nested composite.
     Composite(Box<CompositeInstrument>),
 }
@@ -49,6 +54,7 @@ impl CompositeInstrument {
             children,
             mix_levels,
             split_points: None,
+            chain_effects: Vec::new(),
         }
     }
 
@@ -58,24 +64,60 @@ impl CompositeInstrument {
             children,
             mix_levels: None,
             split_points,
+            chain_effects: Vec::new(),
         }
+    }
+
+    pub(crate) fn new_chain(source: CompositeChild, effects: Vec<Effect>) -> Self {
+        Self {
+            mode: CompositeMode::Chain,
+            children: vec![source],
+            mix_levels: None,
+            split_points: None,
+            chain_effects: effects,
+        }
+    }
+
+    fn tail_seconds(&self) -> f64 {
+        self.chain_effects
+            .iter()
+            .map(|effect| match *effect {
+                Effect::Delay {
+                    seconds,
+                    feedback,
+                    mix,
+                } if mix > 0.0 => seconds * ((0.001_f64.ln() / feedback.ln()).ceil() + 1.0),
+                Effect::Reverb { mix, .. } if mix > 0.0 => 1.5,
+                _ => 0.0,
+            })
+            .sum::<f64>()
+            .min(8.0)
     }
 
     pub(crate) fn solo_oscillator(&self) -> Option<&InstrumentConfig> {
         match self.children.as_slice() {
-            [CompositeChild::Oscillator(config)] if matches!(self.mode, CompositeMode::Layer)
-                && self.mix_levels.is_none() =>
-                    Some(config),
+            [CompositeChild::Oscillator(config) | CompositeChild::AddressedOscillator(config, _)]
+                if matches!(self.mode, CompositeMode::Layer) && self.mix_levels.is_none() =>
+            {
+                Some(config)
+            }
             _ => None,
         }
     }
 
     pub fn release_seconds(&self) -> f64 {
-        self.children.iter().map(|child| match child {
-            CompositeChild::Oscillator(config) => config.release.unwrap_or(0.3),
-            CompositeChild::Sampler(sampler) => sampler.envelope.as_ref().map_or(0.1, |env| env.release),
-            CompositeChild::Composite(composite) => composite.release_seconds(),
-        }).fold(0.0, f64::max)
+        self.children
+            .iter()
+            .map(|child| match child {
+                CompositeChild::Oscillator(config)
+                | CompositeChild::AddressedOscillator(config, _) => config.release.unwrap_or(0.3),
+                CompositeChild::Sampler(sampler) => {
+                    sampler.envelope.as_ref().map_or(0.1, |env| env.release)
+                }
+                CompositeChild::Composite(composite) => composite.release_seconds(),
+            })
+            .fold(0.0, f64::max)
+            + self.tail_seconds()
     }
 
     pub fn trigger_note(
@@ -90,11 +132,19 @@ impl CompositeInstrument {
                 // All children play simultaneously
                 let mut voices = Vec::new();
                 for (i, child) in self.children.iter().enumerate() {
-                    let mix = self.mix_levels.as_ref()
+                    let mix = self
+                        .mix_levels
+                        .as_ref()
                         .and_then(|levels| levels.get(i).copied())
                         .unwrap_or(1.0);
 
-                    let child_voices = trigger_child(child, midi_note, velocity * mix, tuning_pitch, engine_sample_rate);
+                    let child_voices = trigger_child(
+                        child,
+                        midi_note,
+                        velocity * mix,
+                        tuning_pitch,
+                        engine_sample_rate,
+                    );
                     voices.extend(child_voices);
                 }
                 voices
@@ -120,7 +170,13 @@ impl CompositeInstrument {
                     // No explicit split points — try each child and use the one
                     // that has a zone for this note
                     for child in &self.children {
-                        let voices = trigger_child(child, midi_note, velocity, tuning_pitch, engine_sample_rate);
+                        let voices = trigger_child(
+                            child,
+                            midi_note,
+                            velocity,
+                            tuning_pitch,
+                            engine_sample_rate,
+                        );
                         if !voices.is_empty() {
                             return voices;
                         }
@@ -129,13 +185,27 @@ impl CompositeInstrument {
                 }
             }
             CompositeMode::Chain => {
-                // Chain mode: for now, use the first child as the sound source
-                // (effects chain processing is a future enhancement)
-                if let Some(child) = self.children.first() {
-                    trigger_child(child, midi_note, velocity, tuning_pitch, engine_sample_rate)
-                } else {
-                    Vec::new()
+                let Some(source) = self.children.first() else {
+                    return Vec::new();
+                };
+                let voices = trigger_child(
+                    source,
+                    midi_note,
+                    velocity,
+                    tuning_pitch,
+                    engine_sample_rate,
+                );
+                if self.chain_effects.is_empty() || voices.is_empty() {
+                    return voices;
                 }
+                vec![CompositeVoice::Chain(ChainedVoice {
+                    voices,
+                    effects: Box::new(StreamEffects::for_route(
+                        &self.chain_effects,
+                        engine_sample_rate,
+                    )),
+                    tail: (self.tail_seconds() * engine_sample_rate).ceil() as usize,
+                })]
             }
         }
     }
@@ -154,12 +224,16 @@ fn trigger_child(
     engine_sample_rate: f64,
 ) -> Vec<CompositeVoice> {
     match child {
-        CompositeChild::Sampler(sampler) => {
-            sampler.start_voice(midi_note, velocity, tuning_pitch, engine_sample_rate)
-                .map(CompositeVoice::Sampler).into_iter().collect()
-        }
-        CompositeChild::Oscillator(config) => {
+        CompositeChild::Sampler(sampler) => sampler
+            .start_voice(midi_note, velocity, tuning_pitch, engine_sample_rate)
+            .map(CompositeVoice::Sampler)
+            .into_iter()
+            .collect(),
+        CompositeChild::Oscillator(config) | CompositeChild::AddressedOscillator(config, _) => {
             let mut voice = Voice::with_config(engine_sample_rate, config);
+            if let CompositeChild::AddressedOscillator(_, id) = child {
+                voice.address_rack_node(id.clone());
+            }
             let freq = midi_to_freq(midi_note, tuning_pitch);
             voice.note_on(freq, velocity);
             vec![CompositeVoice::Oscillator(voice)]
@@ -175,20 +249,58 @@ fn trigger_child(
 pub enum CompositeVoice {
     Sampler(SamplerVoice),
     Oscillator(Voice),
+    Chain(ChainedVoice),
+}
+
+#[derive(Debug, Clone)]
+pub struct ChainedVoice {
+    voices: Vec<CompositeVoice>,
+    effects: Box<StreamEffects>,
+    tail: usize,
 }
 
 impl CompositeVoice {
     pub fn next_sample(&mut self) -> f64 {
-        match self {
-            CompositeVoice::Sampler(v) => v.next_sample(),
-            CompositeVoice::Oscillator(v) => v.next_sample(),
-        }
+        self.next_sample_bent(0.0)
     }
 
     pub(crate) fn next_sample_bent(&mut self, semitones: f64) -> f64 {
         match self {
             CompositeVoice::Sampler(v) => v.next_sample_bent((semitones / 12.0).exp2()),
             CompositeVoice::Oscillator(v) => v.next_sample_bent(semitones * 100.0),
+            CompositeVoice::Chain(ChainedVoice {
+                voices,
+                effects,
+                tail,
+            }) => {
+                let dry = if voices.iter().all(Self::is_finished) {
+                    if *tail == 0 {
+                        return 0.0;
+                    }
+                    *tail -= 1;
+                    0.0
+                } else {
+                    let sum: f64 = voices
+                        .iter_mut()
+                        .map(|voice| voice.next_sample_bent(semitones))
+                        .sum();
+                    (sum / voices.len() as f64) as f32
+                };
+                let (left, right) = effects.process(dry, dry);
+                f64::from((left + right) * 0.5)
+            }
+        }
+    }
+
+    pub(crate) fn set_rack_parameter(&mut self, node: &str, parameter: &str, value: f64) {
+        match self {
+            Self::Oscillator(voice) => voice.set_rack_parameter(node, parameter, value),
+            Self::Chain(chain) => {
+                for voice in &mut chain.voices {
+                    voice.set_rack_parameter(node, parameter, value);
+                }
+            }
+            Self::Sampler(_) => {}
         }
     }
 
@@ -196,6 +308,9 @@ impl CompositeVoice {
         match self {
             CompositeVoice::Sampler(v) => v.note_off(),
             CompositeVoice::Oscillator(v) => v.note_off(),
+            CompositeVoice::Chain(ChainedVoice { voices, .. }) => {
+                voices.iter_mut().for_each(Self::note_off)
+            }
         }
     }
 
@@ -203,14 +318,17 @@ impl CompositeVoice {
         match self {
             CompositeVoice::Sampler(v) => v.is_finished(),
             CompositeVoice::Oscillator(v) => v.is_finished(),
+            CompositeVoice::Chain(ChainedVoice { voices, tail, .. }) => {
+                *tail == 0 && voices.iter().all(Self::is_finished)
+            }
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use super::super::sampler::{LoadedZone, SampleBuffer};
     use super::*;
-    use super::super::sampler::{SampleBuffer, LoadedZone};
 
     fn make_sine_buffer(freq: f64, duration: f64, sample_rate: u32) -> SampleBuffer {
         let num_samples = (sample_rate as f64 * duration) as usize;
@@ -228,7 +346,8 @@ mod tests {
             key_range_low: low,
             key_range_high: high,
             root_note: root,
-            fine_tune_cents: 0.0, fixed_pitch: false,
+            fine_tune_cents: 0.0,
+            fixed_pitch: false,
             sample_rate: 44100,
             loop_start: None,
             loop_end: None,
@@ -285,7 +404,7 @@ mod tests {
                 CompositeChild::Sampler(child1),
                 CompositeChild::Sampler(child2),
             ],
-            Some(vec![60]),  // Split at MIDI 60
+            Some(vec![60]), // Split at MIDI 60
         );
 
         // Note 50 should go to child 0
@@ -300,10 +419,8 @@ mod tests {
     #[test]
     fn composite_voices_produce_sound() {
         let sampler = Sampler::new(vec![make_zone(0, 127, 69)], false);
-        let composite = CompositeInstrument::new_layer(
-            vec![CompositeChild::Sampler(sampler)],
-            None,
-        );
+        let composite =
+            CompositeInstrument::new_layer(vec![CompositeChild::Sampler(sampler)], None);
 
         let mut voices = composite.trigger_note(69, 1.0, 440.0, 44100.0);
         assert_eq!(voices.len(), 1);
@@ -318,16 +435,74 @@ mod tests {
     }
 
     #[test]
+    fn effect_chain_renders_a_delayed_sample_after_the_dry_voice_finishes() {
+        let sample = LoadedZone {
+            buffer: make_sine_buffer(440.0, 0.025, 44100),
+            ..make_zone(0, 127, 69)
+        };
+        let sampler = Sampler::new(vec![sample], true);
+        let chain = CompositeInstrument::new_chain(
+            CompositeChild::Sampler(sampler),
+            vec![Effect::Delay {
+                seconds: 0.1,
+                feedback: 0.0,
+                mix: 1.0,
+            }],
+        );
+        let mut voice = chain.trigger_note(69, 1., 440., 44100.).remove(0);
+        let output: Vec<_> = (0..6000).map(|_| voice.next_sample()).collect();
+        assert!(output[..4000].iter().all(|sample| sample.abs() < 1e-6));
+        assert!(output[4410..5510].iter().any(|sample| sample.abs() > 0.05));
+        assert!(voice.is_finished());
+    }
+
+    #[test]
+    fn rack_gain_reaches_only_the_addressed_oscillator_through_a_chain() {
+        let patch = InstrumentConfig {
+            waveform: "sine".into(),
+            mixer: Some(0.4),
+            ..InstrumentConfig::default()
+        };
+        let lead = CompositeInstrument::new_chain(
+            CompositeChild::AddressedOscillator(patch.clone(), "lead".into()),
+            vec![Effect::Delay {
+                seconds: 0.05,
+                feedback: 0.0,
+                mix: 0.15,
+            }],
+        );
+        let preset = CompositeInstrument::new_layer(
+            vec![
+                CompositeChild::Composite(Box::new(lead)),
+                CompositeChild::AddressedOscillator(patch, "bass".into()),
+            ],
+            None,
+        );
+        let mut voices = preset.trigger_note(60, 1.0, 440.0, 44100.0);
+        let mut unchanged = voices.clone();
+        for voice in &mut voices {
+            voice.set_rack_parameter("lead", "mixer", 0.0);
+        }
+        let (mut muted_peak, mut reference_peak) = (0.0_f64, 0.0_f64);
+        for frame in 0..8192 {
+            let muted = voices[0].next_sample();
+            let reference = unchanged[0].next_sample();
+            assert_eq!(voices[1].next_sample(), unchanged[1].next_sample());
+            if frame > 6000 {
+                muted_peak = muted_peak.max(muted.abs());
+                reference_peak = reference_peak.max(reference.abs());
+            }
+        }
+        assert!(reference_peak > 0.005);
+        assert!(muted_peak < reference_peak * 0.001);
+    }
+
+    #[test]
     fn nested_composite() {
         let sampler = Sampler::new(vec![make_zone(0, 127, 60)], false);
-        let inner = CompositeInstrument::new_layer(
-            vec![CompositeChild::Sampler(sampler)],
-            None,
-        );
-        let outer = CompositeInstrument::new_layer(
-            vec![CompositeChild::Composite(Box::new(inner))],
-            None,
-        );
+        let inner = CompositeInstrument::new_layer(vec![CompositeChild::Sampler(sampler)], None);
+        let outer =
+            CompositeInstrument::new_layer(vec![CompositeChild::Composite(Box::new(inner))], None);
 
         let voices = outer.trigger_note(60, 1.0, 440.0, 44100.0);
         assert_eq!(voices.len(), 1, "Nested composite should produce 1 voice");
@@ -351,7 +526,9 @@ mod tests {
 
         // Skip attack transient
         for _ in 0..500 {
-            for v in voices.iter_mut() { v.next_sample(); }
+            for v in voices.iter_mut() {
+                v.next_sample();
+            }
         }
 
         let s1 = voices[0].next_sample().abs();
@@ -370,16 +547,16 @@ mod tests {
     #[test]
     fn voice_note_off_and_finish() {
         let sampler = Sampler::new(vec![make_zone(0, 127, 69)], false);
-        let composite = CompositeInstrument::new_layer(
-            vec![CompositeChild::Sampler(sampler)],
-            None,
-        );
+        let composite =
+            CompositeInstrument::new_layer(vec![CompositeChild::Sampler(sampler)], None);
 
         let mut voices = composite.trigger_note(69, 1.0, 440.0, 44100.0);
         assert!(!voices[0].is_finished());
 
         // Play a bit, then release
-        for _ in 0..100 { voices[0].next_sample(); }
+        for _ in 0..100 {
+            voices[0].next_sample();
+        }
         voices[0].note_off();
 
         // Should eventually finish

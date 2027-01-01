@@ -337,7 +337,7 @@ fn prepare_vocals(notes: &mut [ScheduledNote], rate: f64) {
     }
 }
 
-#[derive(Clone)]
+#[derive(Debug, Clone)]
 enum OrderedProcessor {
     Compressor(Compressor),
     Sidechain(Compressor, Option<usize>),
@@ -541,7 +541,7 @@ impl Default for MasterEffects {
     }
 }
 
-#[derive(Clone)]
+#[derive(Debug, Clone)]
 pub(crate) struct StreamEffects {
     chorus: Option<Chorus>,
     delay: Option<Delay>,
