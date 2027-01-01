@@ -15,6 +15,7 @@ pub mod midi;
 pub mod package;
 pub mod parser;
 pub mod preset;
+pub mod preset_rack;
 pub mod qa;
 pub mod vocal;
 pub mod realtime;
@@ -494,10 +495,14 @@ enum WasmLoadedChild {
         mix_levels: Option<Vec<f64>>,
         #[serde(default, rename = "splitPoints")]
         split_points: Option<Vec<u8>>,
+        #[serde(default, rename = "chainEffects")]
+        chain_effects: Option<Vec<compiler::Effect>>,
     },
     Oscillator {
         #[serde(flatten)]
         config: compiler::InstrumentConfig,
+        #[serde(default, rename = "nodeId")]
+        node_id: Option<String>,
     },
 }
 
@@ -527,6 +532,8 @@ struct WasmLoadedPreset {
     mix_levels: Option<Vec<f64>>,
     #[serde(default, rename = "splitPoints")]
     split_points: Option<Vec<u8>>,
+    #[serde(default, rename = "chainEffects")]
+    chain_effects: Option<Vec<compiler::Effect>>,
     #[serde(default)]
     audition_effects: Vec<compiler::Effect>,
     #[serde(default)]
@@ -568,14 +575,19 @@ fn build_composite_child(child: &WasmLoadedChild) -> Result<dsp::composite::Comp
             sampler.envelope = envelope.clone();
             dsp::composite::CompositeChild::Sampler(sampler)
         }
-        WasmLoadedChild::Composite { mode, children, mix_levels, split_points } => {
+        WasmLoadedChild::Composite { mode, children, mix_levels, split_points, chain_effects } => {
             dsp::composite::CompositeChild::Composite(Box::new(build_composite(
-                mode, children, mix_levels.clone(), split_points.clone(),
+                mode, children, mix_levels.clone(), split_points.clone(), chain_effects.as_deref(),
             )?))
         }
-        WasmLoadedChild::Oscillator { config } => {
+        WasmLoadedChild::Oscillator { config, node_id } => {
             package::validate_instrument(config)?;
-            dsp::composite::CompositeChild::Oscillator(config.clone())
+            if let Some(id) = node_id {
+                if !preset_rack::valid_node_id(id) { return Err("Invalid preset device ID".into()); }
+                dsp::composite::CompositeChild::AddressedOscillator(config.clone(), id.as_str().into())
+            } else {
+                dsp::composite::CompositeChild::Oscillator(config.clone())
+            }
         }
     })
 }
@@ -585,8 +597,16 @@ fn build_composite(
     children: &[WasmLoadedChild],
     mix_levels: Option<Vec<f64>>,
     split_points: Option<Vec<u8>>,
+    chain_effects: Option<&[compiler::Effect]>,
 ) -> Result<dsp::composite::CompositeInstrument, String> {
-    let children = children.iter().map(build_composite_child).collect::<Result<_, _>>()?;
+    let mut children = children.iter().map(build_composite_child).collect::<Result<Vec<_>, _>>()?;
+    if let Some(effects) = chain_effects {
+        if mode != "chain" || children.len() != 1 || !package::valid_effect_list(effects)
+            || effects.iter().any(|effect| matches!(effect, compiler::Effect::Sidechain { .. })) {
+            return Err("Invalid preset effect chain".into());
+        }
+        return Ok(dsp::composite::CompositeInstrument::new_chain(children.remove(0), effects.to_vec()));
+    }
     Ok(match mode {
         "split" => dsp::composite::CompositeInstrument::new_split(children, split_points),
         // Existing packages use the legacy layer behavior for chain presets.
@@ -613,6 +633,7 @@ fn build_preset(preset: &WasmLoadedPreset) -> Result<dsp::engine::RegisteredPres
             &preset.children,
             preset.mix_levels.clone(),
             preset.split_points.clone(),
+            preset.chain_effects.as_deref(),
         )?)
     } else {
         dsp::engine::RegisteredPreset::Sampler(build_sampler_from_zones(&preset.zones, preset.is_drum_kit)?)
@@ -1150,6 +1171,12 @@ impl MidiVoice {
         }
         if let Some(parameter) = compiler::TrackParameter::parse(name).filter(|parameter| parameter.accepts(value)) {
             self.values.set(parameter, value);
+        }
+    }
+
+    pub fn set_rack_parameter(&mut self, node: &str, parameter: &str, value: f64) {
+        for voice in &mut self.voices {
+            voice.set_rack_parameter(node, parameter, value);
         }
     }
 

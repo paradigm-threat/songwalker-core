@@ -24,6 +24,10 @@ pub struct Oscillator {
 }
 
 impl Oscillator {
+    pub(crate) fn sample_rate(&self) -> f64 {
+        self.sample_rate
+    }
+
     pub fn new(waveform: Waveform, sample_rate: f64) -> Self {
         Oscillator {
             waveform,
