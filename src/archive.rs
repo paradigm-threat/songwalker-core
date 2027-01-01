@@ -178,6 +178,36 @@ impl Archive {
             .map_err(|_| format!("Expected UTF-8 source in '{path}'"))
     }
 
+    /// Format embedded sources and keep the packed assets, references, and external links.
+    pub fn format_sources(&self, style: crate::formatter::Style) -> Result<Vec<u8>, String> {
+        let mut builder = Builder::new(self.manifest.entry.clone());
+        let mut changed = false;
+        for entry in &self.manifest.files {
+            if entry.reference.is_none() && entry.path.ends_with(".sw") {
+                let before = self.source(&entry.path)?;
+                let after = crate::formatter::format_fragment(&before, style)
+                    .map_err(|error| format!("{}: {error}", entry.path))?;
+                if before != after {
+                    builder.append(entry.path.clone(), after.as_bytes(), None, None)?;
+                    changed = true;
+                    continue;
+                }
+            }
+            let packed = self.ranges.get(&entry.path)
+                .map_or_else(Vec::new, |range| self.bytes[range.clone()].to_vec());
+            builder.files.push((entry.clone(), packed, None));
+        }
+        let before = self.playback_source(None)?;
+        if !changed {
+            crate::formatter::playback_signature(&before)?;
+            return Ok(self.bytes.clone());
+        }
+        let reopened = builder.encode()?;
+        let after = reopened.playback_source(None)?;
+        crate::formatter::verify_equivalent(&before, &after)?;
+        Ok(reopened.bytes)
+    }
+
     /// Expand local top-level includes in declaration order without changing the archived source.
     pub fn playback_source(&self, entry_source: Option<&str>) -> Result<String, String> {
         let mut chain = Vec::new();

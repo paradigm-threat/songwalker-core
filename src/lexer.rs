@@ -143,6 +143,8 @@ impl Lexer {
                 self.advance();
                 Ok(self.spanned(Token::At, start))
             }
+            '.' if self.peek_at(1).is_some_and(|ch| ch.is_ascii_digit())
+                && (start == 0 || self.chars[start - 1] != '.') => self.lex_number(start),
             '.' => {
                 self.advance();
                 Ok(self.spanned(Token::Dot, start))

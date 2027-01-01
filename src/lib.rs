@@ -7,6 +7,7 @@ pub mod cues;
 pub mod dsp;
 mod editor_move;
 pub mod error;
+pub mod formatter;
 pub mod instrument_editor;
 pub mod lexer;
 pub mod libraries;
@@ -159,6 +160,22 @@ impl SongDocument {
     #[wasm_bindgen(constructor)]
     pub fn new(source: &str) -> Result<SongDocument, JsValue> {
         Self::compile(source).map_err(|error| JsValue::from_str(&error))
+    }
+
+    /// Format source using the same implementation as the CLI.
+    pub fn format_source(source: &str, style: &str, project: Option<Vec<u8>>) -> Result<String, JsValue> {
+        let format = || -> Result<String, String> {
+            let style = style.parse()?;
+            let Some(project) = project else {
+                return formatter::format(source, style);
+            };
+            let archive = archive::Archive::open(project)?;
+            let formatted = formatter::format_fragment(source, style)?;
+            formatter::verify_equivalent(&archive.playback_source(Some(source))?,
+                &archive.playback_source(Some(&formatted))?)?;
+            Ok(formatted)
+        };
+        format().map_err(|error| JsValue::from_str(&error))
     }
 
     /// Inspect the arrangement using the compiled document used for playback.
