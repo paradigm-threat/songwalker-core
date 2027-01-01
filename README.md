@@ -277,6 +277,8 @@ String shorthand is also supported as `track.instrument = 'square';`.
 
 ## State-driven playback
 
+The Arrange editor can inspect a compiled timeline and place or move an existing phrase. Rust hosts can use `arrangement::inspect` and `arrangement::edit`. WebAssembly hosts have `SongDocument.arrangement()` and `SongDocument.edit_arrangement()`. An accepted edit returns the updated source, UTF-16 patches, and the new timeline. Moving a phrase preserves other calls and the scheduled settings they rely on.
+
 Native and WebAssembly hosts can use a realtime session to select among preloaded scores
 with top-level `when` callbacks. Playback starts when the host supplies a matching state
 snapshot and uses the same renderer as finite scores. See the
