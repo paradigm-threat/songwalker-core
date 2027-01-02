@@ -86,32 +86,6 @@ pub fn parse(input: &str) -> Result<ast::Program, SongWalkerError> {
     Ok(parser.parse_program()?)
 }
 
-/// WASM-exposed: decode WAV bytes to a preset object for registration.
-/// Returns { name, zones: [{ keyRangeLow, keyRangeHigh, rootNote, sampleRate, samples }] }.
-/// Root note defaults to 60 (C4).
-#[cfg(feature = "wav")]
-#[wasm_bindgen]
-pub fn decode_wav(bytes: &[u8], name: &str, root_note: Option<u8>) -> Result<JsValue, JsValue> {
-    let buffer = dsp::wav::decode_wav(bytes).map_err(|e| JsValue::from_str(&e))?;
-    let zone = dsp::wav::wav_to_zone(buffer.clone(), root_note.unwrap_or(60));
-    let samples_f32: Vec<f32> = zone.buffer.data.iter().map(|&s| s as f32).collect();
-    let preset = serde_json::json!({
-        "name": name,
-        "zones": [{
-            "keyRangeLow": zone.key_range_low,
-            "keyRangeHigh": zone.key_range_high,
-            "rootNote": zone.root_note,
-            "fineTuneCents": zone.fine_tune_cents,
-            "sampleRate": zone.sample_rate,
-            "loopStart": zone.loop_start,
-            "loopEnd": zone.loop_end,
-            "samples": samples_f32
-        }],
-        "isDrumKit": false
-    });
-    serde_wasm_bindgen::to_value(&preset).map_err(|e| JsValue::from_str(&format!("{e}")))
-}
-
 /// WASM-exposed: compile `.sw` source into a JSON event list (strict/editor mode).
 /// Errors if a note plays before track.instrument is set.
 #[wasm_bindgen]
@@ -1008,7 +982,6 @@ pub fn render_note_stream(
         ],
         total_beats: gate_beats,
         end_mode: compiler::EndMode::Release,
-        when_rules: vec![],
     };
 
     package::validate_score(&event_list).map_err(|err| JsValue::from_str(&err))?;
@@ -1267,227 +1240,6 @@ impl MidiVoice {
     }
 }
 
-// ── Real-Time / GameWalker Integration ────────────────────────
-
-use std::collections::HashMap;
-
-/// Real-time rendering session. Supports single or multiple songs; call `playSong` to switch.
-/// State is passed via `set_state` before each block for state-driven song switching.
-#[wasm_bindgen]
-pub struct RealtimeSession {
-    engine: dsp::engine::AudioEngine,
-    songs: HashMap<String, compiler::EventList>,
-    active_ctx: Option<dsp::engine::RealtimeContext>,
-    active_song_id: Option<String>,
-    state: dsp::engine::StateSnapshot,
-    /// Last value seen for playSongIfChanged (avoids restart on same song).
-    prev_state_value: Option<String>,
-    /// When rules from .sw (evaluated before each block).
-    when_rules: Vec<compiler::WhenRule>,
-    /// Previous state values per key (for StateKeyNePrev).
-    prev_state_per_key: HashMap<String, String>,
-}
-
-#[wasm_bindgen]
-impl RealtimeSession {
-    /// Create a session. Pass non-empty `source` to load an initial song (id "default").
-    /// Pass empty `source` for multi-song: use `loadSong` then `playSong`.
-    #[wasm_bindgen(constructor)]
-    pub fn new(source: &str, sample_rate: u32, presets_json: &str) -> Result<RealtimeSession, JsValue> {
-        let mut engine = dsp::engine::AudioEngine::new(sample_rate as f64);
-        if !presets_json.is_empty() && presets_json != "[]" {
-            let presets: Vec<WasmLoadedPreset> = serde_json::from_str(presets_json)
-                .map_err(|e| JsValue::from_str(&format!("Invalid presets JSON: {e}")))?;
-            for preset in &presets {
-                let registered = build_preset(preset);
-                match registered {
-                    dsp::engine::RegisteredPreset::Sampler(s) =>
-                        engine.register_preset(preset.name.clone(), s),
-                    dsp::engine::RegisteredPreset::Composite(c) =>
-                        engine.register_composite(preset.name.clone(), c),
-                }
-            }
-        }
-
-        let mut songs = HashMap::new();
-        let mut active_ctx = None;
-        let mut active_song_id = None;
-        let mut when_rules = Vec::new();
-
-        if !source.is_empty() {
-            let program = parse(source).map_err(|e| JsValue::from_str(&format!("{e}")))?;
-            let event_list = compiler::compile(&program).map_err(|e| JsValue::from_str(&e))?;
-            when_rules.extend(event_list.when_rules.clone());
-            let ctx = engine.create_realtime_context(&event_list);
-            songs.insert("default".to_string(), event_list);
-            active_ctx = Some(ctx);
-            active_song_id = Some("default".to_string());
-        }
-
-        Ok(RealtimeSession {
-            engine,
-            songs,
-            active_ctx,
-            active_song_id,
-            state: dsp::engine::StateSnapshot::default(),
-            prev_state_value: None,
-            when_rules,
-            prev_state_per_key: HashMap::new(),
-        })
-    }
-
-    /// Load a song from `.sw` source. Id is used by `playSong`. Presets already registered in constructor.
-    #[wasm_bindgen(js_name = loadSong)]
-    pub fn load_song(&mut self, id: &str, source: &str) -> Result<(), JsValue> {
-        let program = parse(source).map_err(|e| JsValue::from_str(&format!("{e}")))?;
-        let event_list = compiler::compile(&program).map_err(|e| JsValue::from_str(&e))?;
-        self.when_rules.extend(event_list.when_rules.clone());
-        self.songs.insert(id.to_string(), event_list);
-        Ok(())
-    }
-
-    /// Switch to playing song `id`. Resets to start. No-op if id not loaded.
-    #[wasm_bindgen(js_name = playSong)]
-    pub fn play_song(&mut self, id: &str) -> Result<(), JsValue> {
-        if let Some(event_list) = self.songs.get(id) {
-            let ctx = self.engine.create_realtime_context(event_list);
-            self.active_ctx = Some(ctx);
-            self.active_song_id = Some(id.to_string());
-            self.prev_state_value = Some(id.to_string());
-        }
-        Ok(())
-    }
-
-    /// If state[key] changed, switch to song id = state[key] (as string). No restart on same value.
-    /// Call after setState, before processBlock. Id must be loaded via loadSong.
-    #[wasm_bindgen(js_name = playSongIfChanged)]
-    pub fn play_song_if_changed(&mut self, state_key: &str) -> Result<(), JsValue> {
-        let current = self
-            .state
-            .get_number(state_key)
-            .map(|n| n.to_string())
-            .or_else(|| self.state.get_string(state_key).map(|s| s.to_string()));
-        if let Some(ref id) = current {
-            if self.prev_state_value.as_deref() != Some(id.as_str()) {
-                self.play_song(id)?;
-            }
-        }
-        Ok(())
-    }
-
-    /// Set external state before the next process_block. JSON: `{"song_id": 3, "level": "world"}`.
-    #[wasm_bindgen(js_name = setState)]
-    pub fn set_state(&mut self, state_json: &str) -> Result<(), JsValue> {
-        self.state = dsp::engine::StateSnapshot::from_json(state_json)
-            .map_err(|e| JsValue::from_str(&format!("Invalid state JSON: {e}")))?;
-        Ok(())
-    }
-
-    /// Render one block of mono f32 samples. Returns silence if no song active.
-    #[wasm_bindgen(js_name = processBlock)]
-    pub fn process_block(&mut self, block_size: usize) -> Vec<f32> {
-        // Evaluate when rules before rendering (song-driven switching).
-        self.evaluate_when_rules();
-
-        if let Some(ref mut ctx) = self.active_ctx {
-            let block = self.engine.process_block(ctx, block_size, Some(&self.state));
-            block.iter().map(|&s| s as f32).collect()
-        } else {
-            vec![0.0_f32; block_size]
-        }
-    }
-
-    fn evaluate_when_rules(&mut self) {
-        use compiler::WhenAction;
-        let rules = self.when_rules.clone();
-        for rule in rules {
-            if self.when_condition_matches(&rule.condition) {
-                match &rule.action {
-                    WhenAction::Continue => {}
-                    WhenAction::PlaySong(v) => {
-                        if let Some(id) = self.resolve_when_value(v) {
-                            let _ = self.play_song(&id);
-                        }
-                    }
-                }
-                return; // First match wins.
-            }
-        }
-    }
-
-    fn when_condition_matches(&mut self, c: &compiler::WhenCondition) -> bool {
-        match c {
-            compiler::WhenCondition::StateKeyEq { key, value } => {
-                let current = self.state_value_to_string(key);
-                let expected = self.resolve_when_value(value);
-                match (current, expected) {
-                    (Some(cur), Some(exp)) => cur == exp,
-                    _ => false,
-                }
-            }
-            compiler::WhenCondition::StateKeyNePrev { key } => {
-                let current = self.state_value_to_string(key);
-                let prev = self.prev_state_per_key.get(key).map(String::as_str);
-                let changed = match (&current, prev) {
-                    (Some(cur), Some(p)) => cur != p,
-                    (Some(_), None) => true,
-                    (None, _) => false,
-                };
-                if let Some(ref cur) = current {
-                    self.prev_state_per_key.insert(key.clone(), cur.clone());
-                }
-                changed
-            }
-            compiler::WhenCondition::StateKeyIn { key, values } => {
-                let current = self.state_value_to_string(key);
-                if let Some(ref cur) = current {
-                    for v in values {
-                        if let Some(s) = self.resolve_when_value(v) {
-                            if cur == &s {
-                                return true;
-                            }
-                        }
-                    }
-                }
-                false
-            }
-        }
-    }
-
-    fn state_value_to_string(&self, key: &str) -> Option<String> {
-        self.state
-            .get_number(key)
-            .map(|n| n.to_string())
-            .or_else(|| self.state.get_string(key).map(|s| s.to_string()))
-    }
-
-    fn resolve_when_value(&self, v: &compiler::WhenValue) -> Option<String> {
-        match v {
-            compiler::WhenValue::Number(n) => Some(n.to_string()),
-            compiler::WhenValue::String(s) => Some(s.clone()),
-            compiler::WhenValue::StateKey(key) => self.state_value_to_string(key),
-        }
-    }
-
-    /// True if active song has reached the end (or no song active).
-    #[wasm_bindgen(js_name = isFinished)]
-    pub fn is_finished(&self) -> bool {
-        self.active_ctx
-            .as_ref()
-            .map(|c| c.is_finished())
-            .unwrap_or(true)
-    }
-
-    /// Output length of active song in samples, or 0 if none.
-    #[wasm_bindgen(js_name = outputLength)]
-    pub fn output_length(&self) -> usize {
-        self.active_ctx
-            .as_ref()
-            .map(|c| c.output_length())
-            .unwrap_or(0)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1523,7 +1275,6 @@ mod tests {
             ],
             total_beats: 1.0,
             end_mode: compiler::EndMode::Release,
-            when_rules: vec![],
         };
 
         let engine = dsp::engine::AudioEngine::new(44100.0);
