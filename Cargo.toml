@@ -34,7 +34,9 @@ url = "2"
 minimp3 = { version = "0.5", optional = true }
 
 [features]
-default = []
+default = ["wav"]
+# WAV file loading for prerendered audio
+wav = ["dep:hound"]
 # Enable networking & catalog management capabilities
 catalog = ["dep:reqwest", "dep:tokio", "dep:base64", "dep:directories", "dep:minimp3"]
 

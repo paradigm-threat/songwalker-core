@@ -186,3 +186,66 @@ Create a public website at [songwalker.net](https://songwalker.net) that serves 
 *   **About Section**: Brief description of the project and language.
 *   **Documentation**: Language reference, tutorial, and examples (can link to a `/docs` subpath or separate page).
 *   **GitHub Link**: Link to the repository.
+
+---
+
+## 10. Current Status & Recommendations (2025-03)
+
+**What's done:** Phases 0–5 largely complete. Rust core (lexer, parser, compiler, full DSP), WASM, CLI, web editor (songwalker-site), preset system, VSTi. See [PLAN_STATUS.md](PLAN_STATUS.md) for detailed feature completion.
+
+**What's not done:** Chumsky parser (hand-rolled used instead); SolidJS/Svelte (vanilla TS + Monaco); block-based streaming render; LSP/rename.
+
+### 10.1 Refactoring Recommendations
+
+| Area | Recommendation |
+|------|----------------|
+| **Error types** | Unify `SongWalkerError` (Lex, Parse) with `CompileError`; add span info; use `ariadne` for diagnostics |
+| **lib.rs** | Split WASM bindings (`WasmLoadedPreset`, etc.) into `wasm.rs` or `bindings.rs` |
+| **Filter** | Wire `BiquadFilter` into `Voice` chain; add to preset schema |
+| **Compiler errors** | Replace `Result<_, String>` with `Result<_, CompileError>` |
+
+### 10.2 Different Directions
+
+| Option | Description |
+|-------|-------------|
+| **Streaming render** | Chunked output for long songs; reduce memory in browser |
+| **Real-time engine** | `process_block()` API for VSTi; batch render remains for offline |
+| **Chumsky** | Revisit if grammar grows; current parser sufficient for now |
+| **State-driven songs** | Required for game-walker; see [feature_requests/state_driven_songs.md](feature_requests/state_driven_songs.md) |
+
+### 10.3 Cleanup
+
+- **Cargo.toml:** Verify `edition = "2024"` (or use 2021 if 2024 unstable)
+- **Unused deps:** Audit optional features
+- **compile vs compile_strict:** Document; consider single API with mode flag
+
+### 10.4 Hardening
+
+- **Panic audit:** Replace `unwrap()`/`expect()` with `?` or explicit errors
+- **Bounds checks:** Sampler zones, preset registration
+- **WASM size:** `wasm-opt`; `opt-level = "z"` for release
+- **Sample rate:** Validate 44.1k–192k
+
+### 10.5 Unit Tests
+
+- **Lexer:** Unicode, empty input, edge tokens
+- **Parser:** Malformed programs, recursion depth
+- **Compiler:** Infinite loops, large event lists
+- **DSP:** Nyquist, DC, NaN guard
+- **Snapshot:** Render fixture `.sw` → hash; CI regression
+
+### 10.6 Organization
+
+- **docs/ROADMAP.md:** Prioritized backlog
+- **src/compile/:** Optional submodule for lexer, parser, compiler
+- **preset/loader:** Consider `loader/` submodule if it grows
+
+### 10.7 What Should Be Done Next
+
+**Immediate:** Wire filter into voice; add CompileError; snapshot test; panic audit.
+
+**Short-term:** State-driven songs (blocks game-walker); retro synth Phase 1; expand tests; split lib.rs.
+
+**Medium-term:** Retro synth Phases 2–3; streaming render; real-time process_block; fuzz testing.
+
+See [PLAN_STATUS.md](PLAN_STATUS.md) for full details.
