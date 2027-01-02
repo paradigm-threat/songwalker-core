@@ -212,6 +212,26 @@ pub fn buffer_for(settings: &ChipSettings, sample_rate: u32) -> Result<ChipBuffe
     Ok(rendered)
 }
 
+/// Number of songs in a chip file.
+pub fn track_count(bytes: &[u8]) -> Result<u32, String> {
+    native::track_count(bytes)
+}
+
+/// Planned playback length for one chip track, in seconds.
+pub fn song_seconds(bytes: &[u8], track: u32) -> Result<f64, String> {
+    native::song_seconds(bytes, track)
+}
+
+/// Render each voice alone so a converter can follow onsets, pitch, and level.
+pub fn render_isolated_voices(
+    bytes: &[u8],
+    track: u32,
+    seconds: f64,
+    sample_rate: u32,
+) -> Result<Vec<(String, Vec<f32>)>, String> {
+    native::render_isolated_voices(bytes, track, seconds, sample_rate)
+}
+
 pub fn inspect(bytes: &[u8]) -> Result<ChipInspection, String> {
     inspect_prepared(bytes)
 }
@@ -743,6 +763,62 @@ mod native {
         Ok(Emu(raw))
     }
 
+    pub fn track_count(bytes: &[u8]) -> Result<u32, String> {
+        let emu = open(bytes, 44_100)?;
+        Ok(unsafe { gme_track_count(emu.0) }.max(0) as u32)
+    }
+
+    pub fn song_seconds(bytes: &[u8], track: u32) -> Result<f64, String> {
+        let track = track.saturating_sub(1) as i32;
+        let emu = open(bytes, 44_100)?;
+        let count = unsafe { gme_track_count(emu.0) };
+        if track < 0 || track >= count {
+            return Err("Chip track is out of range".into());
+        }
+        let (duration_ms, _, _) = plan_ms(&emu, track, 44_100)?;
+        Ok(f64::from(duration_ms.max(1)) / 1000.0)
+    }
+
+    pub fn render_isolated_voices(
+        bytes: &[u8],
+        track: u32,
+        seconds: f64,
+        sample_rate: u32,
+    ) -> Result<Vec<(String, Vec<f32>)>, String> {
+        let names = voice_names(bytes)?;
+        let limit_ms = (seconds.max(0.05) * 1000.0).round().clamp(1.0, 600_000.0) as u32;
+        let mut voices = Vec::with_capacity(names.len());
+        for (index, name) in names.iter().enumerate() {
+            let mute = names
+                .iter()
+                .enumerate()
+                .filter(|(other, _)| *other != index)
+                .map(|(_, label)| label.clone())
+                .collect::<Vec<_>>();
+            let settings = ChipSettings {
+                file: "voice".into(),
+                mode: "song".into(),
+                track,
+                mute,
+                sample: None,
+                overlap: "polyphonic".into(),
+                release: "natural".into(),
+                enhance: ChipEnhance {
+                    echo: false,
+                    ..ChipEnhance::default()
+                },
+            };
+            let (left, right) = render_song_limited(bytes, &settings, sample_rate, limit_ms)?;
+            let mono = left
+                .iter()
+                .zip(right.iter())
+                .map(|(l, r)| (l + r) * 0.5)
+                .collect();
+            voices.push((name.clone(), mono));
+        }
+        Ok(voices)
+    }
+
     pub fn voice_names(bytes: &[u8]) -> Result<Vec<String>, String> {
         let emu = open(bytes, 44_100)?;
         let count = unsafe { gme_voice_count(emu.0) }.max(0);
@@ -975,6 +1051,20 @@ mod native {
 #[cfg(target_arch = "wasm32")]
 mod native {
     use super::*;
+    pub fn track_count(_bytes: &[u8]) -> Result<u32, String> {
+        Err("Chip track count is prepared by the browser renderer".into())
+    }
+    pub fn song_seconds(_bytes: &[u8], _track: u32) -> Result<f64, String> {
+        Err("Chip song length is prepared by the browser renderer".into())
+    }
+    pub fn render_isolated_voices(
+        _bytes: &[u8],
+        _track: u32,
+        _seconds: f64,
+        _sample_rate: u32,
+    ) -> Result<Vec<(String, Vec<f32>)>, String> {
+        Err("Chip voices are rendered by the browser chip module".into())
+    }
     pub fn voice_names(_bytes: &[u8]) -> Result<Vec<String>, String> {
         Err("Chip voice names are prepared by the browser renderer".into())
     }
